@@ -1,0 +1,180 @@
+(ns clojure-lsp.element-test
+  (:require
+   [clojure-lsp.element :as element]
+   [clojure.test :refer [deftest is testing]]))
+
+(def ^:private els
+  ;; :name and :bucket on every element (dense); :doc and :macro on one each
+  ;; (sparse), which is the split the real corpus produces at 24/43.
+  (into [{:bucket :var-definitions :name 'foo :uri "file:///a.clj"
+          :row 1 :col 1 :doc "only here" :macro true}]
+        (map (fn [i] {:bucket :var-usages :name (symbol (str "v" i))
+                      :uri "file:///a.clj" :row i :col 1}))
+        (range 1 50)))
+
+(deftest freeze-round-trips
+  (let [[_ elems] (element/freeze-block (element/interner) els)]
+    (testing "every element is = to its original, both directions"
+      (is (= (count els) (count elems)))
+      (doseq [[orig e] (map vector els elems)]
+        (is (= orig e))
+        (is (= e orig))))
+    (testing "keyword lookup and destructuring read straight from columns"
+      (let [e (first elems)]
+        (is (= 'foo (:name e)))
+        (is (= :var-definitions (:bucket e)))
+        (let [{:keys [name row doc]} e]
+          (is (= ['foo 1 "only here"] [name row doc])))))
+    (testing "absent keys are nil, and not-found is honoured"
+      (let [e (second elems)]
+        (is (nil? (:doc e)))
+        (is (= ::missing (get e :doc ::missing)))
+        (is (false? (contains? e :doc)))
+        (is (true? (contains? e :name)))))
+    (testing "sparse keys survive the parallel-array encoding"
+      (is (= "only here" (:doc (first elems))))
+      (is (true? (:macro (first elems)))))
+    (testing "assoc falls out to a plain map — the query-template sites in queries.clj"
+      (let [e (first elems)
+            e' (assoc e :lang :clj)]
+        (is (map? e'))
+        (is (= :clj (:lang e')))
+        (is (= 'foo (:name e')))
+        (is (nil? (:lang e)) "the Elem itself is unchanged")))
+    (testing "hashing matches the map it is equal to, so sets and map keys work"
+      (let [e (first elems)]
+        (is (= (hash (into {} e)) (hash e)))
+        (is (contains? #{(into {} (first els))} e))))
+    (testing "seq, keys and into all agree with the original"
+      (let [e (first elems)]
+        (is (= (into {} (first els)) (into {} e)))
+        (is (= (set (keys (first els))) (set (keys e))))
+        (is (= (count (first els)) (count e)))))))
+
+(deftest per-uri-blocks
+  (let [in (element/interner)
+        a  {:var-definitions [{:bucket :var-definitions :name 'foo :uri "file:///a.clj"
+                               :row 1 :col 1}]
+            :var-usages      [{:bucket :var-usages :name 'bar :uri "file:///a.clj"
+                               :row 2 :col 1 :to 'shared.ns}]}
+        b  {:var-usages      [{:bucket :var-usages :name 'baz :uri "file:///b.clj"
+                               :row 9 :col 3 :to 'shared.ns}]}
+        fa (element/freeze-uri in a)
+        fb (element/freeze-uri in b)]
+    (testing "a frozen uri keeps its bucket shape and its contents"
+      (is (= (set (keys a)) (set (keys fa))))
+      (is (= (:var-definitions a) (:var-definitions fa)))
+      (is (= (:var-usages a) (:var-usages fa)))
+      (is (= (:var-usages b) (:var-usages fb))))
+    (testing "blocks frozen separately share values through the one interner"
+      (is (identical? (:to (first (:var-usages fa)))
+                      (:to (first (:var-usages fb))))))
+    (testing "replacing one uri leaves the other untouched — the whole point"
+      (let [analysis {"file:///a.clj" fa "file:///b.clj" fb}
+            b2 (element/freeze-uri in {:var-usages [{:bucket :var-usages :name 'quux
+                                                     :uri "file:///b.clj" :row 1 :col 1}]})
+            analysis' (assoc analysis "file:///b.clj" b2)]
+        (is (identical? (get analysis "file:///a.clj")
+                        (get analysis' "file:///a.clj")))
+        (is (= 'quux (:name (first (:var-usages (get analysis' "file:///b.clj"))))))))))
+
+(deftest freeze-analysis-round-trips
+  (let [analysis {"file:///a.clj" {:var-usages (vec (take 30 els))}
+                  "file:///b.clj" {:var-definitions (vec (drop 30 els))}}
+        [_ frozen] (element/freeze-analysis analysis)]
+    (testing "a whole analysis round-trips, uri by uri and bucket by bucket"
+      (is (= (set (keys analysis)) (set (keys frozen))))
+      (doseq [[uri buckets] analysis
+              [bucket orig] buckets]
+        (is (= orig (get-in frozen [uri bucket])))))))
+
+(deftest under-cursor-agrees-frozen-and-not
+  (let [raw (mapv (fn [i] {:bucket :var-usages :name (symbol (str "v" i))
+                           :uri "file:///a.clj"
+                           :name-row i :name-col 1 :name-end-row i :name-end-col 9})
+                  (range 1 40))
+        no-span (conj raw {:bucket :var-usages :name 'no-span :uri "file:///a.clj"})
+        [_ frozen] (element/freeze-block (element/interner) no-span)
+        naive (fn [els row col]
+                (filterv (fn [{:keys [name-row name-col name-end-row name-end-col]}]
+                           (and name-row (<= name-row row name-end-row)
+                                (<= name-col col name-end-col)))
+                         els))]
+    (testing "the column scan matches the per-element predicate at every position"
+      (doseq [row (range 0 42) col [0 1 5 9 10]]
+        (is (= (naive no-span row col) (element/under-cursor frozen row col))
+            (str "row " row " col " col))
+        (is (= (naive no-span row col) (element/under-cursor no-span row col))
+            (str "maps, row " row " col " col))))
+    (testing "an element with no name span never matches"
+      (is (empty? (filter #(= 'no-span (:name %)) (element/under-cursor frozen 1 1)))))))
+
+(deftest first-under-cursor-short-circuits
+  (let [raw (mapv (fn [i] {:bucket :var-usages :name (symbol (str "v" i)) :uri "file:///a.clj"
+                           :name-row 1 :name-col 1 :name-end-row 1 :name-end-col 9})
+                  (range 0 200))
+        [_ frozen] (element/freeze-block (element/interner) raw)]
+    (testing "returns the same element the collecting form would return first"
+      (doseq [row [0 1 2] col [0 1 5 9 10]]
+        (is (= (first (element/under-cursor frozen row col))
+               (element/first-under-cursor frozen row col))
+            (str row "," col))
+        (is (= (first (element/under-cursor raw row col))
+               (element/first-under-cursor raw row col))
+            (str "maps " row "," col))))
+    (testing "it stops at the hit rather than scanning the rest"
+      ;; Every element matches, so a scanning implementation touches all 200.
+      ;; The bound is one CHUNK, not one element: `map` yields a chunked seq
+      ;; and `reduce` realises the whole 32-element chunk before `reduced`
+      ;; takes effect. That is Clojure's chunking, not this function's — the
+      ;; predecessor `find-first` transduced and behaved identically, and on
+      ;; the real path `elems` is a vector, where `reduce` stops dead.
+      (let [seen (atom 0)
+            counted (map (fn [e] (swap! seen inc) e) raw)]
+        (element/first-under-cursor counted 1 1)
+        (is (<= @seen 32) (str "touched " @seen " of 200"))
+        (is (< @seen 200) "did not short-circuit at all")))))
+
+;; The three below exist because a reviewer executed the code and found what
+;; reading it did not. Each fixture uses the shape that actually breaks.
+
+(deftest equality-holds-against-integer-positions
+  (testing "Integer positions — 146,711 of them in the real corpus — must still compare equal"
+    (let [m {:bucket :var-usages :name 'a :uri "file:///a.clj"
+             :name-row (Integer/valueOf 700) :name-col (Integer/valueOf 4)
+             :name-end-row (Integer/valueOf 700) :name-end-col (Integer/valueOf 9)}
+          [_ [e]] (element/freeze-block (element/interner) [m])]
+      (is (= m e))
+      (is (= e m))
+      (is (= (hash m) (hash e)) "hash must agree so sets work")
+      (is (contains? #{m} e) "must be findable in a Clojure set")
+      ;; NOT asserted: (.equals m e). That is false between two ordinary
+      ;; Clojure maps holding Integer vs Long — measured — so requiring it of
+      ;; Elem would demand behaviour a plain map does not have.
+      (is (= (.equals ^Object m e) (.equals ^Object m {:bucket :var-usages :name 'a
+                                                      :uri "file:///a.clj"
+                                                      :name-row 700 :name-col 4
+                                                      :name-end-row 700 :name-end-col 9}))
+          "Elem's .equals behaves exactly as the equivalent long-valued map's"))))
+
+(deftest elem-is-callable
+  (testing "a map is callable, and third-party linters receive elements"
+    (let [[_ [e]] (element/freeze-block (element/interner)
+                                        [{:bucket :locals :name 'x :name-row 1 :name-col 1
+                                          :name-end-row 1 :name-end-col 2}])]
+      (is (= 'x (e :name)))
+      (is (= ::nope (e :absent ::nope)))
+      (is (= ['x] (map e [:name]))))))
+
+(deftest un-columnable-values-do-not-abort-the-freeze
+  (testing "a bad raw-int value drops that key instead of killing compaction"
+    (let [bad {:bucket :var-usages :name 'a :name-row 1 :name-col 1
+               :name-end-row 1 :name-end-col 2
+               ;; :arity and :id are dense raw-int columns; a keyword and a nil
+               ;; must both be dropped rather than throw inside the freeze
+               :arity :many :id nil}
+          [_ [e]] (element/freeze-block (element/interner) [bad])]
+      (is (some? e) "the freeze survived")
+      (is (= 'a (:name e)) "good keys still read")
+      (is (nil? (:arity e)) "a keyword in an int column is dropped, not fatal")
+      (is (nil? (:id e)) "a nil in an int column is dropped, not fatal"))))
