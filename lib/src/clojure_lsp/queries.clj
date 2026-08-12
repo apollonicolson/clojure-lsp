@@ -1,6 +1,7 @@
 (ns clojure-lsp.queries
   (:require
    [clojure-lsp.dep-graph :as dep-graph]
+   [clojure-lsp.element :as element]
    [clojure-lsp.logger :as logger]
    [clojure-lsp.shared :refer [fast=] :as shared]
    [clojure.set :as set]
@@ -631,29 +632,20 @@
   [_db element _]
   [element])
 
-(defn ^:private xf-under-cursor [row col]
-  (filter (fn [{:keys [name-row name-col name-end-row name-end-col]}]
-            (and name-row
-                 (<= name-row row name-end-row)
-                 (<= name-col col name-end-col)))))
+(defn find-all-elements-under-cursor
+  [db uri row col]
+  (into [] (mapcat #(element/under-cursor % row col))
+        (vals (get-in db [:analysis uri]))))
 
 (defn find-element-under-cursor
   [db uri row col]
-  (find-first (comp (mapcat val)
-                    (xf-under-cursor row col))
-              (get-in db [:analysis uri])))
-
-(defn find-all-elements-under-cursor
-  [db uri row col]
-  (into []
-        (comp (mapcat val)
-              (xf-under-cursor row col))
-        (get-in db [:analysis uri])))
+  ;; `some` short-circuits across buckets, `first-under-cursor` within one
+  (some #(element/first-under-cursor % row col)
+        (vals (get-in db [:analysis uri]))))
 
 (defn find-local-under-cursor
   [db uri line column]
-  (find-first (xf-under-cursor line column)
-              (get-in db [:analysis uri :locals])))
+  (element/first-under-cursor (get-in db [:analysis uri :locals]) line column))
 
 (defn find-definition-from-cursor [db uri row col]
   (try
