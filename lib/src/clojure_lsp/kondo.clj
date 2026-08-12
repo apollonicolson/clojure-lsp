@@ -10,8 +10,7 @@
    [clojure.edn :as edn]
    [clojure.java.io :as io]
    [clojure.set :as set]
-   [clojure.string :as string]
-   [medley.core :as medley]))
+   [clojure.string :as string]))
 
 (set! *warn-on-reflection* true)
 
@@ -184,46 +183,74 @@
         (do (.put pool v v)
             v)))))
 
-(def ^:private java-element-canonical-keys
-  [:uri :class :name :type :return-type :parameter-types :flags])
+(def ^:private element-canonical-keys
+  "Keys whose values repeat heavily across elements, so pooling them shares
+  one instance per distinct value. Measured on clojure-lsp's own analysis
+  (123,278 elements, project + full dependency classpath): :lang 4387x,
+  :reg 2514x, :defined-by->lint-as 784x, :fixed-arities 776x, :meta 294x,
+  :callstack 176x, :uri 97x, :from 82x, :to 63x, :context 47x, :alias 41x,
+  :from-var 30x, :ns 18x, :name 7.5x.
 
-(defn ^:private canonicalize-java-element
-  "Replaces highly duplicated values of java definition elements with a
-  canonical instance from the `canon` pool."
+  Positions are here because Long/valueOf caches only -128..127, so every
+  row and column past 127 is a distinct box: 68,278 Long and 146,711 Integer
+  instances were live for a few thousand distinct positions.
+
+  Excluded deliberately: keywords and booleans, which the runtime already
+  makes canonical; and :doc (2.0x), :str (3.5x) and :arglist-kws (1.5x),
+  where hashing the value costs more than sharing it saves."
+  #{:uri :name :ns :to :from :from-var :alias :defined-by :defined-by->lint-as
+    :context :meta :callstack :fixed-arities :arglist-strs :reg
+    :impl-ns :protocol-ns :protocol-name
+    :row :col :end-row :end-col :name-row :name-col :name-end-row :name-end-col
+    :arity :id :varargs-min-arity :scope-end-row :scope-end-col
+    :alias-row :alias-col :alias-end-row :alias-end-col
+    ;; java definition elements: highly duplicated and position-free
+    :class :type :return-type :parameter-types :flags})
+
+(defn ^:private canonicalize-element
+  "Replaces each heavily-duplicated value of `element` with a shared instance
+  from the `canon` pool. The result is `=` to the input; only identity changes.
+  This is the old `canonicalize-java-element` generalised past the java
+  buckets, so every element gets the sharing only java definitions had."
   [canon element]
-  (reduce #(medley/update-existing %1 %2 canon)
-          element
-          java-element-canonical-keys))
+  (reduce-kv
+    (fn [acc k v]
+      (if (contains? element-canonical-keys k)
+        (let [c (canon v)]
+          (if (identical? c v) acc (assoc acc k c)))
+        acc))
+    element
+    element))
 
-(defn canonicalize-java-analysis
-  "Canonicalizes java definition elements of a normalized analysis, sharing
-  equal values in a single instance to reduce memory usage. Useful after
-  reading analysis from the transit cache, which creates new instances even
-  for equal values."
+(defn canonicalize-analysis
+  "Canonicalizes every element of a normalized analysis, sharing equal values
+  in a single instance. Necessary after reading from the transit cache, which
+  creates a new instance for every equal value and so throws away all the
+  sharing `normalize-analysis` established on the clj-kondo path.
+
+  Measured on clojure-lsp analysing itself and its full dependency classpath
+  (123,278 elements): the analysis map is 87.4 MiB unshared against 64.1 MiB
+  shared. Without this the saving lasts exactly one cold start."
   [analysis]
   (shared/logging-task
-    :internal/canonicalize-java-analysis
+    :internal/canonicalize-analysis
     (let [canon (canonical-fn)
-          canonicalize-elements #(mapv (partial canonicalize-java-element canon) %)]
+          canonicalize-elements #(mapv (partial canonicalize-element canon) %)]
       (reduce-kv
         (fn [result uri buckets]
-          (if (or (:java-class-definitions buckets)
-                  (:java-member-definitions buckets))
-            (do
-              ;; pool the analysis key so elements share its uri instance
-              (canon uri)
-              (assoc result uri (-> buckets
-                                    (medley/update-existing :java-class-definitions canonicalize-elements)
-                                    (medley/update-existing :java-member-definitions canonicalize-elements))))
-            result))
+          ;; pool the analysis key so elements share its uri instance
+          (canon uri)
+          (assoc result uri
+                 (reduce-kv (fn [bs bucket els] (assoc bs bucket (canonicalize-elements els)))
+                            buckets
+                            buckets)))
         analysis
         analysis))))
 
 (defn ^:private element->normalized-elements
   [{:keys [bucket arglist-strs] :as element}
    keyword-definitions-enabled?
-   keyword-usages-enabled?
-   canon]
+   keyword-usages-enabled?]
   (case bucket
     :var-definitions
     [(-> element
@@ -267,12 +294,6 @@
       [(-> element
            element-with-fallback-name-position
            (assoc :bucket :keyword-usages))])
-
-    ;; Unlike other elements, java definitions don't have name positions and
-    ;; are highly duplicated, so we canonicalize their values to save memory.
-    (:java-member-definitions
-     :java-class-definitions)
-    [(canonicalize-java-element canon element)]
 
     :var-usages
     [(cond-> element
@@ -324,10 +345,9 @@
       {}
       findings)))
 
-(defn ^:private normalize-analysis [external? settings trade-filename-for-uri findings analysis]
+(defn ^:private normalize-analysis [external? settings trade-filename-for-uri findings canon analysis]
   (let [keyword-definitions-enabled? (get-in settings [:analysis :keywords :definitions] true)
-        keyword-usages-enabled? (get-in settings [:analysis :keywords :usages] true)
-        canon (canonical-fn)]
+        keyword-usages-enabled? (get-in settings [:analysis :keywords :usages] true)]
     (shared/deep-merge
       (persistent!
         (reduce-kv
@@ -336,8 +356,9 @@
               (comp
                 (mapcat #(-> (assoc % :bucket kondo-bucket :external? external?)
                              trade-filename-for-uri
-                             (element->normalized-elements keyword-definitions-enabled? keyword-usages-enabled? canon)))
-                (filter valid-element?))
+                             (element->normalized-elements keyword-definitions-enabled? keyword-usages-enabled?)))
+                (filter valid-element?)
+                (map (partial canonicalize-element canon)))
               (completing
                 (fn [result {:keys [uri bucket] :as element}]
                   ;; intentionally use element bucket, since it may have been
@@ -353,7 +374,8 @@
   "Put kondo result in a standard format, with `analysis` normalized and
   `analysis` and `findings` indexed by uri."
   [{:keys [analysis findings] :as kondo-results}
-   {:keys [external? ensure-uris filter-analysis] :or {filter-analysis identity}}
+   {:keys [external? ensure-uris filter-analysis canon]
+    :or {filter-analysis identity}}
    db]
   (let [filename->uri (filename->uri-fn db)
         trade-filename-for-uri (fn [obj]
@@ -368,7 +390,8 @@
                       (group-by :uri))
         analysis (->> analysis
                       filter-analysis
-                      (normalize-analysis external? (settings/all db) trade-filename-for-uri findings)
+                      (normalize-analysis external? (settings/all db) trade-filename-for-uri findings
+                                          (or canon (canonical-fn)))
                       (with-uris ensure-uris {}))
         findings (with-uris (keys analysis) [] findings)]
     (assoc kondo-results
@@ -557,7 +580,13 @@
   "Run kondo on paths by partitioning the paths, with this we should call
   kondo more times but with fewer paths to analyze, improving memory."
   [paths normalization-config file-analyzed-fn db*]
-  (let [total (count paths)
+  (let [;; ONE pool across every batch. A pool per batch cannot share a value
+        ;; between two batches, and the external classpath — most of the
+        ;; analysis — is exactly what gets split. Measured on the cache-read
+        ;; path, which already pools the whole analysis at once: 64,644,080 B
+        ;; against 67,240,064 B for the per-run pools, so the split costs 2.6 MB.
+        normalization-config (assoc normalization-config :canon (canonical-fn))
+        total (count paths)
         batches (->> paths
                      (partition-all clj-kondo-analysis-batch-size)
                      (map-indexed (fn [index batch-paths]

@@ -382,7 +382,7 @@
 
         (and (= :jdk-already-installed result)
              global-db)
-        (let [analysis (lsp.kondo/canonicalize-java-analysis (:analysis global-db))]
+        (let [analysis (lsp.kondo/canonicalize-analysis (:analysis global-db))]
           (swap! db* #(-> %
                           (lsp.kondo/db-with-analysis {:analysis analysis
                                                        :external? true})

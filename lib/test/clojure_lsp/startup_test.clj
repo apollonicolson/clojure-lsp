@@ -53,7 +53,7 @@
                                                        :analysis analysis
                                                        :dep-graph dep-graph
                                                        :documents documents})
-                      lsp.kondo/canonicalize-java-analysis identity
+                      lsp.kondo/canonicalize-analysis identity
                       dep-graph/refresh-analysis (fn [& _] (throw (ex-info "should not rebuild dep-graph" {})))]
           (let [db* (atom {:project-analysis-type :project-and-full-dependencies})]
             (#'startup/load-db-cache! "/project" db*)
@@ -63,7 +63,7 @@
     (testing "rebuilds the dep-graph when the cache has none (older cache format)"
       (with-redefs [db/read-local-cache (constantly {:project-analysis-type :project-and-full-dependencies
                                                      :analysis analysis})
-                    lsp.kondo/canonicalize-java-analysis identity
+                    lsp.kondo/canonicalize-analysis identity
                     dep-graph/refresh-analysis (fn [db _old _new _internal?] (assoc db :rebuilt? true))]
         (let [db* (atom {:project-analysis-type :project-and-full-dependencies})]
           (#'startup/load-db-cache! "/project" db*)

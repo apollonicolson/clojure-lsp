@@ -19,7 +19,7 @@
                                             :flags #{:public}}]
                   :java-member-definitions [(java-member "CONSTANT")
                                             (java-member "otherConstant")]}
-        result (#'lsp.kondo/normalize-analysis true {} identity {} analysis)
+        result (#'lsp.kondo/normalize-analysis true {} identity {} (#'lsp.kondo/canonical-fn) analysis)
         class-def (first (get-in result [uri :java-class-definitions]))
         [member-a member-b] (get-in result [uri :java-member-definitions])]
     (testing "elements are kept even without name positions"
@@ -52,16 +52,22 @@
                                        :clj-kondo/ignore-id :G__1234
                                        :row 2 :col 42 :end-row 2 :end-col 57
                                        :name-row 2 :name-col 43 :name-end-row 2 :name-end-col 52}]}
-        result (#'lsp.kondo/normalize-analysis false {} identity {} analysis)
+        result (#'lsp.kondo/normalize-analysis false {} identity {} (#'lsp.kondo/canonical-fn) analysis)
         element (first (get-in result [clj-uri :java-class-usages]))]
     (testing "ignore hint metadata with unserializable values is dropped"
       (is element)
       (is (not (contains? element :clj-kondo/ignore)))
       (is (not (contains? element :clj-kondo/ignore-id))))))
 
-(deftest canonicalize-java-analysis-test
-  (let [clj-uri "file:///a.clj"
-        clj-buckets {:var-definitions [{:name 'foo}]}
+(deftest canonicalize-analysis-test
+  (let [clj-uri-a "file:///a.clj"
+        clj-uri-b "file:///b.clj"
+        clj-element (fn [nm] {:bucket :var-usages
+                              :external? false
+                              :name (symbol (String. (str nm)))
+                              :to (symbol (String. "some.shared.ns"))
+                              :name-row 1 :name-col 1 :name-end-row 1 :name-end-col 4})
+        clj-buckets {:var-usages [{:bucket :var-definitions :name 'foo}]}
         analysis {(String. uri) {:java-class-definitions [{:class (String. "my.foo.Bar")
                                                            :uri (String. uri)
                                                            :bucket :java-class-definitions
@@ -73,18 +79,34 @@
                                                            (assoc (java-member "otherConstant")
                                                                   :bucket :java-member-definitions
                                                                   :external? true)]}
-                  clj-uri clj-buckets}
-        result (lsp.kondo/canonicalize-java-analysis analysis)
+                  clj-uri-a {:var-usages [(clj-element "aaa")]}
+                  clj-uri-b {:var-usages [(clj-element "bbb")]}}
+        result (lsp.kondo/canonicalize-analysis analysis)
         class-def (first (get-in result [uri :java-class-definitions]))
-        [member-a member-b] (get-in result [uri :java-member-definitions])]
+        [member-a member-b] (get-in result [uri :java-member-definitions])
+        clj-a (first (get-in result [clj-uri-a :var-usages]))
+        clj-b (first (get-in result [clj-uri-b :var-usages]))]
     (testing "java definition values share the same instance"
       (is (identical? (:class member-a) (:class member-b)))
       (is (identical? (:class class-def) (:class member-a)))
       (is (identical? (:uri member-a) (:uri member-b)))
       (is (identical? (:type member-a) (:type member-b)))
       (is (identical? (:flags member-a) (:flags member-b))))
-    (testing "other analysis stays untouched"
-      (is (identical? clj-buckets (get result clj-uri))))))
+    (testing "clojure elements share too, across uris — this is what the java-only
+             version did not do, and what the transit cache destroys on every read"
+      (is (identical? (:to clj-a) (:to clj-b))))
+    (testing "positions are pooled past the Long cache, where every box is distinct"
+      (let [big (fn [n] {:bucket :var-usages :external? false :name 'x
+                         :name-row n :name-col 1 :name-end-row n :name-end-col 4})
+            r (lsp.kondo/canonicalize-analysis {"file:///c.clj" {:var-usages [(big 5000) (big 5000)]}})
+            [p q] (get-in r ["file:///c.clj" :var-usages])]
+        (is (identical? (:name-row p) (:name-row q)))))
+    (testing "canonicalizing changes identity only, never value"
+      (is (= (get analysis clj-uri-a) (get result clj-uri-a)))
+      (is (= (get analysis (String. uri)) (get result uri))))
+    (testing "an untouched bucket still round-trips equal"
+      (is (= {clj-uri-a clj-buckets}
+             (lsp.kondo/canonicalize-analysis {clj-uri-a clj-buckets}))))))
 
 (deftest merge-batch-results-test
   (let [batch-a {:external? true
