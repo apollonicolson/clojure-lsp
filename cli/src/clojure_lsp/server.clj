@@ -9,6 +9,7 @@
    [clojure-lsp.handlers :as handler]
    [clojure-lsp.logger :as logger]
    [clojure-lsp.nrepl :as nrepl]
+   [clojure-lsp.ports :as ports]
    [clojure-lsp.producer :as producer]
    [clojure-lsp.settings :as settings]
    [clojure-lsp.shared :as shared]
@@ -21,8 +22,6 @@
    [lsp4clj.coercer :as coercer]
    [lsp4clj.lsp.requests :as lsp.requests]
    [medley.core :as medley]
-   [promesa.core :as p]
-   [promesa.exec :as p.exec]
    [taoensso.timbre :as timbre]
    [taoensso.timbre.appenders.community.otlp :as timbre.otlp])
   (:import
@@ -31,13 +30,8 @@
 
 (set! *warn-on-reflection* true)
 
-(defmacro eventually [& body]
-  `(p/thread ~@body))
-
-(def ^:private changes-executor (memoize p.exec/forkjoin-executor))
-
-(defmacro after-changes [& body]
-  `(p/thread-call (changes-executor) (^:once fn* [] ~@body)))
+;; the regular 36 of the 47 dispatch methods live in ports/registry as data
+(ports/install!)
 
 (def diagnostics-debounce-ms 25)
 (def change-debounce-ms 50)
@@ -202,17 +196,6 @@
 
 ;;;; clojure extra features
 
-(defmethod jsonrpc.server/receive-request "clojure/dependencyContents" [_ components params]
-  (->> (medley/update-existing params :uri normalize-uri)
-       (handler/dependency-contents components)
-       (conform-or-log ::coercer/uri)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "clojure/serverInfo/raw" [_ components _params]
-  (->> components
-       handler/server-info-raw
-       eventually))
-
 (defmethod jsonrpc.server/receive-notification "clojure/serverInfo/log" [_ components _params]
   (future
     (try
@@ -221,12 +204,6 @@
         (logger/error e)
         (throw e)))))
 
-(defmethod jsonrpc.server/receive-request "clojure/cursorInfo/raw" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/cursor-info-raw components)
-       eventually))
-
 (defmethod jsonrpc.server/receive-notification "clojure/cursorInfo/log" [_ components params]
   (future
     (try
@@ -234,18 +211,6 @@
       (catch Throwable e
         (logger/error e)
         (throw e)))))
-
-(defmethod jsonrpc.server/receive-request "clojure/clojuredocs/raw" [_ components params]
-  (->> params
-       (handler/clojuredocs-raw components)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "clojure/workspace/projectTree/nodes" [_ components params]
-  (->> params
-       (conform-or-log ::clojure-coercer/project-tree-params)
-       (handler/project-tree-nodes components)
-       (conform-or-log ::clojure-coercer/project-tree-response)
-       eventually))
 
 ;;;; Document sync features
 
@@ -268,224 +233,9 @@
 (defmethod jsonrpc.server/receive-notification "textDocument/didClose" [_ components params]
   (handler/did-close components (normalize-doc-uri params)))
 
-(defmethod jsonrpc.server/receive-request "textDocument/references" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/references components)
-       (conform-or-log ::coercer/locations-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/completion" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/completion components)
-       (conform-or-log ::coercer/completion-items-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "completionItem/resolve" [_ components item]
-  (->> item
-       (conform-or-log ::coercer/input.completion-item)
-       (handler/completion-resolve-item components)
-       (conform-or-log ::coercer/completion-item-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/prepareRename" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/prepare-rename components)
-       (conform-or-log ::coercer/prepare-rename-or-error)
-       after-changes))
-
-(defmethod jsonrpc.server/receive-request "textDocument/rename" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/rename components)
-       (conform-or-log ::coercer/workspace-edit-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/hover" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/hover components)
-       (conform-or-log ::coercer/hover-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/signatureHelp" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/signature-help components)
-       (conform-or-log ::coercer/signature-help-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/formatting" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/formatting components)
-       (conform-or-log ::coercer/edits-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/rangeFormatting" [_this components params]
-  (->> params
-       normalize-doc-uri
-       (handler/range-formatting components)
-       (conform-or-log ::coercer/edits-or-error)
-       after-changes))
-
-(defmethod jsonrpc.server/receive-request "textDocument/codeAction" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/code-actions components)
-       (conform-or-log ::coercer/code-actions-or-error)
-       after-changes))
-
-(defmethod jsonrpc.server/receive-request "textDocument/codeLens" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/code-lens components)
-       (conform-or-log ::coercer/code-lenses-or-error)
-       after-changes))
-
-(defmethod jsonrpc.server/receive-request "codeLens/resolve" [_ components code-lens]
-  (->> code-lens
-       (handler/code-lens-resolve components)
-       (conform-or-log ::coercer/code-lens-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/definition" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/definition components)
-       (conform-or-log ::coercer/location-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/declaration" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/declaration components)
-       (conform-or-log ::coercer/location-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/implementation" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/implementation components)
-       (conform-or-log ::coercer/locations-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/documentSymbol" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/document-symbol components)
-       (conform-or-log ::coercer/document-symbols-or-error)
-       after-changes))
-
-(defmethod jsonrpc.server/receive-request "textDocument/documentHighlight" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/document-highlight components)
-       (conform-or-log ::coercer/document-highlights-or-error)
-       after-changes))
-
-(defmethod jsonrpc.server/receive-request "textDocument/semanticTokens/full" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/semantic-tokens-full components)
-       (conform-or-log ::coercer/semantic-tokens-or-error)
-       after-changes))
-
-(defmethod jsonrpc.server/receive-request "textDocument/semanticTokens/range" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/semantic-tokens-range components)
-       (conform-or-log ::coercer/semantic-tokens-or-error)
-       after-changes))
-
-(defmethod jsonrpc.server/receive-request "textDocument/prepareCallHierarchy" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/prepare-call-hierarchy components)
-       (conform-or-log ::coercer/call-hierarchy-items-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "callHierarchy/incomingCalls" [_ components params]
-  (->> params
-       (handler/call-hierarchy-incoming components)
-       (conform-or-log ::coercer/call-hierarchy-incoming-calls-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "callHierarchy/outgoingCalls" [_ components params]
-  (->> params
-       (handler/call-hierarchy-outgoing components)
-       (conform-or-log ::coercer/call-hierarchy-outgoing-calls-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/linkedEditingRange" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/linked-editing-ranges components)
-       (conform-or-log ::coercer/linked-editing-ranges-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/foldingRange" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/folding-range components)
-       (conform-or-log ::coercer/folding-ranges-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "textDocument/selectionRange" [_ components params]
-  (->> params
-       normalize-doc-uri
-       (handler/selection-range components)
-       (conform-or-log ::coercer/selection-ranges-response)
-       eventually))
-
 ;;;; Workspace features
 
 ;; https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#workspaceFeatures
-
-(defmethod jsonrpc.server/receive-request "workspace/executeCommand" [_ components params]
-  (->> params
-       (handler/execute-command components)
-       (conform-or-log ::coercer/any-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-notification "workspace/didChangeConfiguration" [_ components params]
-  (->> params
-       (handler/did-change-configuration components)
-       eventually))
-
-(defmethod jsonrpc.server/receive-notification "workspace/didChangeWatchedFiles" [_ components params]
-  (->> (medley/update-existing params
-                               :changes (fn [changes]
-                                          (mapv (fn [change]
-                                                  (medley/update-existing change :uri normalize-uri))
-                                                changes)))
-       (conform-or-log ::coercer/did-change-watched-files-params)
-       (handler/did-change-watched-files components)))
-
-(defmethod jsonrpc.server/receive-request "workspace/symbol" [_ components params]
-  (->> params
-       (handler/workspace-symbols components)
-       (conform-or-log ::coercer/workspace-symbols-or-error)
-       eventually))
-
-(defmethod jsonrpc.server/receive-request "workspace/willRenameFiles" [_ components params]
-  (->> (medley/update-existing params
-                               :files (fn [files]
-                                        (mapv (fn [file]
-                                                (-> file
-                                                    (medley/update-existing :old-uri normalize-uri)
-                                                    (medley/update-existing :new-uri normalize-uri)))
-                                              files)))
-       (handler/will-rename-files components)
-       (conform-or-log ::coercer/workspace-edit-or-error)
-       after-changes))
-
-(defmethod jsonrpc.server/receive-notification "workspace/didRenameFiles" [_ components params]
-  (->> params
-       (handler/did-rename-files components)
-       eventually))
 
 (defn capabilities [settings]
   (conform-or-log

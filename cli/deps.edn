@@ -6,7 +6,10 @@
         io.opentelemetry/opentelemetry-sdk-extension-autoconfigure {:mvn/version "1.63.0"}
         io.opentelemetry/opentelemetry-exporter-otlp {:mvn/version "1.63.0"}
         clojure-lsp/lib {:local/root "../lib"}
-        funcool/promesa {:mvn/version "12.0.0"}}
+        funcool/promesa {:mvn/version "12.0.0"}
+        ;; the protocol registry — one table for LSP, DAP and MCP, replacing
+        ;; the three hand-rolled surfaces (lsp4clj, the bencode pod, the CLI)
+        typmk/defport {:local/root "/home/apollon/GitHub/defnet/defport"}}
  :paths ["src" "resources"]
  :aliases {:test {:extra-deps {clojure-lsp/test-helper {:local/root "../test-helper"}
                                lambdaisland/kaocha {:mvn/version "1.91.1392"}
