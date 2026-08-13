@@ -154,6 +154,24 @@
                         "--features=clj_easy.graal_build_time.InitClojureClasses"
                         (when-not (fs/windows?) "-march=compatibility")
                         "-O1"
+                        ;; Required the moment any defport namespace becomes
+                        ;; reachable. Cheshire holds a JsonFactory in a
+                        ;; top-level def, InitClojureClasses evaluates that at
+                        ;; build time, and native-image rejects a Jackson
+                        ;; object in the image heap because those classes
+                        ;; default to run-time initialisation:
+                        ;;
+                        ;;   UnsupportedFeatureException: An object of type
+                        ;;   'com.fasterxml.jackson.core.JsonFactory' was found
+                        ;;   in the image heap
+                        ;;
+                        ;; Harmless today -- defport is on the classpath but
+                        ;; nothing loads it, so the factory is never built.
+                        ;; Verified against a three-namespace probe: with this
+                        ;; flag defport's LSP surface images cleanly, and its
+                        ;; requiring-resolve async detection survives the
+                        ;; closed world (unwrap resolves at build time).
+                        "--initialize-at-build-time=com.fasterxml.jackson"
                         ;; --pgo is Oracle GraalVM only. On Community Edition
                         ;; native-image rejects it outright -- "Unrecognized
                         ;; option(s): '--pgo=...'" -- so `bb native-cli` could
