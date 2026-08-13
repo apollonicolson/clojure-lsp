@@ -253,3 +253,63 @@
     (testing "out of range behaves like a vector"
       (is (= ::nf (nth v 999 ::nf)))
       (is (thrown? IndexOutOfBoundsException (nth v 999))))))
+
+(deftest flat-collections-become-id-arrays
+  (let [in (element/interner)
+        e  (fn [v] {:bucket :var-definitions :name 'f :name-row 1 :name-col 1
+                    :name-end-row 1 :name-end-col 2 :arglist-strs v})
+        [_ [a b c d]] (element/freeze-block
+                        in [(e ["x" "y"]) (e (list "x" "y")) (e #{"x" "y"}) (e ["x" "y"])])]
+    (testing "kind survives, so a vector is not a list and a set is not either"
+      (is (vector? (:arglist-strs a)))
+      (is (seq? (:arglist-strs b)))
+      (is (set? (:arglist-strs c)))
+      (is (= ["x" "y" "z"] (conj (:arglist-strs a) "z")) "conj appends on a vector"))
+    (testing "contents round-trip"
+      (is (= ["x" "y"] (:arglist-strs a)))
+      (is (= '("x" "y") (:arglist-strs b)))
+      (is (= #{"x" "y"} (:arglist-strs c))))
+    (testing "the strings inside go to the text table, and a repeat adds nothing"
+      (is (= (:arglist-strs a) (:arglist-strs d)))
+      (let [before (element/text-size in)]
+        (element/freeze-block in [(e ["x" "y"])])
+        (is (= before (element/text-size in))
+            "re-freezing the same collection interns no new byte run")))
+    (testing "a collection containing a map still boxes rather than corrupting"
+      (let [[_ [m]] (element/freeze-block in [(e [{:nested true}])])]
+        (is (= [{:nested true}] (:arglist-strs m)))))))
+
+(deftest raw-columns-narrow-to-their-own-range
+  (let [mk (fn [row col] {:bucket :var-usages :name 'v :uri "file:///a.clj"
+                          :name-row row :name-col col
+                          :name-end-row row :name-end-col (+ col 2)})]
+    (testing "small positions round-trip through a narrowed column"
+      (let [[_ es] (element/freeze-block (element/interner)
+                                         [(mk 1 1) (mk 40 12) (mk 126 100)])]
+        (is (= [1 40 126] (mapv :name-row es)))
+        (is (= [1 12 100] (mapv :name-col es)))))
+    (testing "a value past a byte forces the column wider, and still round-trips"
+      (let [[_ es] (element/freeze-block (element/interner)
+                                         [(mk 1 1) (mk 30000 4) (mk 126 7)])]
+        (is (= [1 30000 126] (mapv :name-row es)))))
+    (testing "a value past a short keeps the column at int"
+      (let [[_ es] (element/freeze-block (element/interner)
+                                         [(mk 1 1) (mk 2000000 4)])]
+        (is (= [1 2000000] (mapv :name-row es)))))
+    (testing "absent stays absent at every width"
+      (doseq [big [10 30000 2000000]]
+        (let [[_ [a b]] (element/freeze-block
+                          (element/interner)
+                          [(assoc (mk 1 1) :name-end-col nil) (mk big 2)])]
+          (is (nil? (:name-end-col a)) (str "width for max " big))
+          (is (= big (:name-row b))))))
+    (testing "under-cursor still agrees with the predicate over a narrowed column"
+      (let [ms [(mk 1 1) (mk 2 5) (mk 3 9)]
+            [_ es] (element/freeze-block (element/interner) ms)]
+        (doseq [row [0 1 2 3 4] col [0 1 3 5 9 12]]
+          (is (= (filterv (fn [{:keys [name-row name-col name-end-row name-end-col]}]
+                            (and name-row (<= name-row row name-end-row)
+                                 (<= name-col col name-end-col)))
+                          ms)
+                 (element/under-cursor es row col))
+              (str row "," col)))))))

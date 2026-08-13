@@ -71,6 +71,28 @@
 (def ^:private T-KW  3)
 (def ^:private T-INT 4)   ; the value itself, inline — no object at all
 (def ^:private T-OBJ 5)
+;; 7 is the last tag that fits: (7 << 28) + the 28-bit mask is exactly
+;; Integer/MAX_VALUE. An eighth would make every id of that type negative —
+;; which is why the collection KIND lives in the array rather than in a tag of
+;; its own. Slot 0 is the kind; the elements follow.
+(deftype ^:private IdKey [^ints a]
+  ;; The pool key IS the id array — not a copy of the collection it came from.
+  ;;
+  ;; The first cut keyed on [kind (vec v)], which retained the whole original
+  ;; collection in the index on top of the int[] in the pool. Measured, that
+  ;; made the interner BIGGER: 5,491,200 -> 5,619,408 bytes. It is the same
+  ;; mistake this namespace exists to remove — an index holding the values —
+  ;; reproduced one layer down. Keying on the array means it is retained once
+  ;; and serves as both key and value.
+  Object
+  (hashCode [_] (java.util.Arrays/hashCode a))
+  (equals [_ o] (and (instance? IdKey o)
+                     (java.util.Arrays/equals a ^ints (.-a ^IdKey o)))))
+
+(def ^:private T-COLL 6)
+(def ^:private K-VEC 0)
+(def ^:private K-LIST 1)
+(def ^:private K-SET 2)
 
 (deftype Interner [^clojure_lsp.intern.StringTable text
                    ^ArrayList others
@@ -98,10 +120,11 @@
   the same name have the same id, and `=` on the reconstructed symbols is the
   slow way to learn what an int comparison already knew.
 
-  Small integers are encoded IN the id and never become objects. Everything
-  else — maps, sets, vectors — falls back to a boxed pool, which is the layer
-  still worth attacking: measured, 4,697 vectors cost 1.5 MiB, and they are
-  vectors OF strings that belong in the text table as id arrays."
+  Small integers are encoded IN the id and never become objects, and a
+  collection of scalars becomes an int[] of their ids rather than a boxed
+  collection — :arglist-strs and :callstack are vectors OF strings, and boxed
+  they measured 4,697 values at 1.5 MiB, 335 bytes each. Only genuinely
+  irreducible values — maps, nested collections — reach the boxed pool."
   []
   (->Interner (si/table) (ArrayList.) (HashMap.)))
 
@@ -120,6 +143,28 @@
       (keyword? v) (txt T-KW (subs (str v) 1))
       (and (integer? v) (<= 0 (long v) ID-MASK))
       (bit-or (bit-shift-left T-INT TAG-SHIFT) (long v))
+
+      ;; a flat collection of scalars becomes an int[] of ids. Nested or
+      ;; map-valued content falls through to the boxed pool below, because an
+      ;; id array can only hold things this function can turn into one id.
+      (and (or (vector? v) (set? v) (seq? v))
+           (every? #(or (symbol? %) (string? %) (keyword? %)
+                        (and (integer? %) (<= 0 (long %) ID-MASK)))
+                   v))
+      (let [kind (cond (set? v) K-SET (vector? v) K-VEC :else K-LIST)
+            ids  (int-array (cons kind (map #(intern! in %) v)))
+            ^HashMap idx (.-other-idx in)
+            ;; kind sits in slot 0 of the array, so a vector and an equal list
+            ;; have different keys — collapsing them turned (conj v x) into a
+            ;; prepend the first time this pool was written
+            k (->IdKey ids)]
+        (or (.get idx k)
+            (let [^ArrayList os (.-others in)
+                  i (.size os)]
+              (.add os ids)
+              (.put idx k (bit-or (bit-shift-left T-COLL TAG-SHIFT) i))
+              (.get idx k))))
+
       :else
       ;; class-tagged key: a java.util.HashMap compares with .equals, and
       ;; APersistentVector.equals is true for ANY equal java.util.List, so a
@@ -135,6 +180,8 @@
               (.put idx v (bit-or (bit-shift-left T-OBJ TAG-SHIFT) i))
               (.get idx v)))))))
 
+(declare ivalue)
+
 (defn ^:private ivalue [^Interner in ^long id]
   (let [tag (bit-shift-right id TAG-SHIFT)
         i   (bit-and id ID-MASK)]
@@ -143,6 +190,12 @@
       T-STR (si/str-of (.-text in) i)
       T-KW  (keyword (si/str-of (.-text in) i))
       T-INT i
+      T-COLL (let [^ints ids (.get ^ArrayList (.-others in) (int i))
+                   xs (map #(ivalue in (aget ids %)) (range 1 (alength ids)))]
+               (condp == (aget ids 0)
+                 K-SET  (set xs)
+                 K-LIST (apply list xs)
+                 (vec xs)))
       (.get ^ArrayList (.-others in) (int i)))))
 
 (deftype Block [^int n dense cols side ^Interner in]
@@ -172,12 +225,70 @@
 
 (def ^:private absent-int Integer/MIN_VALUE)
 
+(defn ^:private raw-at
+  "Value at `i` of a raw column, whatever width it was narrowed to.
+
+  The cursor scans read columns directly rather than through `col-get` —
+  that is the point of them — so they need this rather than an `^ints` cast.
+  The branch is monomorphic per column in any real loop and the JIT folds it;
+  what it replaces is a map lookup and a key-set test per element."
+  ^long [c ^long i]
+  (condp instance? c
+    (Class/forName "[B") (long (aget ^bytes c (int i)))
+    (Class/forName "[S") (long (aget ^shorts c (int i)))
+    (long (aget ^ints c (int i)))))
+
+(defn ^:private narrow-absent
+  "The absent sentinel for a narrowed column: the minimum of its own type, so
+  no legal value can collide with it."
+  ^long [c]
+  (condp instance? c
+    (Class/forName "[B") Byte/MIN_VALUE
+    (Class/forName "[S") Short/MIN_VALUE
+    Integer/MIN_VALUE))
+
+(defn ^:private narrow
+  "An int[] as the narrowest array type that holds every value in it.
+
+  Chosen per column from its own contents rather than from a guess about what
+  positions look like: a row number and a column number have very different
+  ranges, and a generated file breaks any fixed rule. A column containing the
+  int sentinel keeps whatever width still distinguishes it."
+  [^ints a]
+  (let [n (alength a)
+        [lo hi] (areduce a i acc [Long/MAX_VALUE Long/MIN_VALUE]
+                         (let [v (aget a i)]
+                           (if (== v absent-int)
+                             acc
+                             [(min (long (nth acc 0)) (long v))
+                              (max (long (nth acc 1)) (long v))])))]
+    (cond
+      (and (> (long lo) Byte/MIN_VALUE) (<= (long hi) Byte/MAX_VALUE))
+      (let [b (byte-array n)]
+        (dotimes [i n] (aset b i (byte (if (== (aget a i) absent-int) Byte/MIN_VALUE (aget a i)))))
+        b)
+
+      (and (> (long lo) Short/MIN_VALUE) (<= (long hi) Short/MAX_VALUE))
+      (let [sh (short-array n)]
+        (dotimes [i n] (aset sh i (short (if (== (aget a i) absent-int) Short/MIN_VALUE (aget a i)))))
+        sh)
+
+      :else a)))
+
 
 (defn ^:private col-get [^Block s k ^long i]
-  (if-let [^ints c (get (.cols s) k)]
+  (if-let [c (get (.cols s) k)]
     (if (raw-int-keys k)
-      (let [v (aget c i)] (if (== v absent-int) none (long v)))
-      (let [id (aget c i)] (if (zero? id) none (ivalue (.in s) id))))
+      ;; a raw column is byte[], short[] or int[], whichever its own largest
+      ;; value needed. Positions are small — rows in the thousands, columns in
+      ;; the hundreds — and paying 4 bytes for all of them was 8 columns of
+      ;; mostly-zero high bits.
+      (let [v (long (condp instance? c
+                      (Class/forName "[B") (aget ^bytes c (int i))
+                      (Class/forName "[S") (aget ^shorts c (int i))
+                      (aget ^ints c (int i))))]
+        (if (== v (narrow-absent c)) none v))
+      (let [id (aget ^ints c (int i))] (if (zero? id) none (ivalue (.in s) id))))
     none))
 
 (defn ^:private side-get [^Block s k ^long i]
@@ -429,6 +540,13 @@
                                  (aset ^ints va j (.intValue ^Integer (.get vs j))))
                                (assoc! m k [ha va])))
                            (transient {}) (vec (.keySet hbuf))))
+           ;; narrow AFTER filling: the width can only be chosen once every
+           ;; value is known, and a second pass over 13 columns is cheaper than
+           ;; carrying a growable per-column type through the write loop
+           cols  (persistent!
+                   (reduce-kv (fn [m k ^ints a]
+                                (assoc! m k (if (raw-int-keys k) (narrow a) a)))
+                              (transient {}) cols))
            block (->Block (int n) (vec dense) cols side in)]
        [block (->ElemVec block (int 0) (int n))]))))
 
@@ -496,15 +614,16 @@
   [elems ^long row ^long col]
   (if (instance? Elem (first elems))
     (let [^Block b (.-store ^Elem (first elems))
-          ^ints nr (get (.cols b) :name-row)
-          ^ints nc (get (.cols b) :name-col)
-          ^ints er (get (.cols b) :name-end-row)
-          ^ints ec (get (.cols b) :name-end-col)]
+          nr (get (.cols b) :name-row)
+          nc (get (.cols b) :name-col)
+          er (get (.cols b) :name-end-row)
+          ec (get (.cols b) :name-end-col)
+          gone (narrow-absent nr)]
       (reduce (fn [_ ^Elem e]
-                (let [i (.-handle e) a (aget nr i)]
-                  (when (and (not (== a absent-int))
-                             (<= a row (aget er i))
-                             (<= (aget nc i) col (aget ec i)))
+                (let [i (.-handle e) a (raw-at nr i)]
+                  (when (and (not (== a gone))
+                             (<= a row (raw-at er i))
+                             (<= (raw-at nc i) col (raw-at ec i)))
                     (reduced e))))
               nil elems))
     (reduce (fn [_ {:keys [name-row name-col name-end-row name-end-col] :as e}]
@@ -530,17 +649,18 @@
   [elems ^long row ^long col]
   (if (instance? Elem (first elems))
     (let [^Block b (.-store ^Elem (first elems))
-          ^ints nr (get (.cols b) :name-row)
-          ^ints nc (get (.cols b) :name-col)
-          ^ints er (get (.cols b) :name-end-row)
-          ^ints ec (get (.cols b) :name-end-col)]
+          nr (get (.cols b) :name-row)
+          nc (get (.cols b) :name-col)
+          er (get (.cols b) :name-end-row)
+          ec (get (.cols b) :name-end-col)
+          gone (narrow-absent nr)]
       (into []
             (filter (fn [^Elem e]
                       (let [i (.-handle e)
-                            a (aget nr i)]
-                        (and (not (== a absent-int))
-                             (<= a row (aget er i))
-                             (<= (aget nc i) col (aget ec i))))))
+                            a (raw-at nr i)]
+                        (and (not (== a gone))
+                             (<= a row (raw-at er i))
+                             (<= (raw-at nc i) col (raw-at ec i))))))
             elems))
     (into []
           (filter (fn [{:keys [name-row name-col name-end-row name-end-col]}]
