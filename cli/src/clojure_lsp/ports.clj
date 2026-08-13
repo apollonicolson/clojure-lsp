@@ -140,11 +140,17 @@
              ;; call; the table has to as well.
              (let [handler @handler
                    x (if (= :components threads) components params)
-                   x (cond (= :doc-uri in)  (normalize-doc-uri x)
+                   ;; nil FIRST. `arity` calls (.getDeclaredMethods (class f))
+                   ;; and (class nil) is nil, so reaching that branch with no
+                   ;; :in threw NPE before the handler ran — killing all 12
+                   ;; rows that have no input transform, including every
+                   ;; clojure/*/raw request. Nothing invoked a dispatched
+                   ;; method in the unit tests, so it shipped green.
+                   x (cond (nil? in)        x
+                           (= :doc-uri in)  (normalize-doc-uri x)
                            (keyword? in)    (conform-or-log method in x)
                            (= 2 (arity in)) (in method x)
-                           (ifn? in)        (in x)
-                           :else            x)
+                           :else            (in x))
                    r (if (= :components threads) (handler x) (handler components x))]
                (if out (conform-or-log method out r) r)))))))
 

@@ -62,3 +62,29 @@
     (doseq [[method {:keys [kind]}] ports/registry]
       (let [on-req (contains? (set (keys (methods jsonrpc.server/receive-request))) method)]
         (is (= (= :request kind) on-req) method)))))
+
+(deftest every-row-actually-dispatches
+  ;; The gap that let four broken rows and then a null-input NPE ship green:
+  ;; nothing in this repo invoked a dispatched method. This calls every row's
+  ;; installed function with a stub handler, so a row that throws before
+  ;; reaching its handler fails here rather than in an editor.
+  (let [called (atom #{})]
+    (doseq [[method {:keys [kind threads handler] :as row}] ports/registry]
+      (with-redefs-fn {handler (if (= :components threads)
+                                 (fn [_] (swap! called conj method) {:ok true})
+                                 (fn [_ _] (swap! called conj method) {:ok true}))}
+        (fn []
+          (let [mf (if (= :request kind)
+                     jsonrpc.server/receive-request
+                     jsonrpc.server/receive-notification)
+                params {:text-document {:uri "file:///a.clj"} :position {:line 0 :character 0}}
+                components {:db* (atom {}) :producer nil}]
+            (is (nil? (try (let [r (mf method components params)]
+                             (when (instance? java.util.concurrent.Future r) @r))
+                           nil
+                           (catch Throwable t
+                             (str method " threw " (.getName (class t)) ": " (.getMessage t)))))
+                method)))))
+    (testing "and the handler was actually reached, not merely not-thrown"
+      (is (= (set (keys ports/registry)) @called)
+          (str "never reached: " (pr-str (remove @called (keys ports/registry))))))))
