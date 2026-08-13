@@ -187,47 +187,73 @@
         (System/gc))
       (swap! db* assoc :full-scan-analysis-startup true))))
 
-(defn ^:private freeze-analysis!
-  "Compacts the analysis into columns, OFF the startup critical path.
+(def compaction-threshold
+  "How many uri-writes may accumulate before the analysis is recompacted.
 
-  Freezing measured +1.2s on a warm start when done inline — 2.0s to 3.3s —
-  which buys 61.6 MiB down to 23.9 but charges every restart for it. Nothing
-  needs the compact form to be present before startup reports done: `Elem`
-  satisfies the map contract, so the two representations are interchangeable
-  to every reader, and the swap is invisible to a query in flight.
+  Compaction is not a startup event. Every write in `file-management` replaces
+  one uri with plain maps, so without a recurring pass a long editing session
+  reverts uri by uri and ends the day holding more than it started with — the
+  measured 23.3 MiB would be an artefact of the minute after startup. 250 is
+  about 20% of a 1,279-uri project, and one pass costs ~230 ms off-thread."
+  250)
+
+(defn ^:private compact!
+  "Compacts the analysis into columns, OFF whatever thread called it.
+
+  Freezing measured +1.2s inline on a warm start — 2.0s to 3.3s — for a win
+  nothing needs synchronously: `Elem` satisfies the map contract, so the two
+  representations are interchangeable to every reader and the swap is
+  invisible to a query in flight.
 
   Only uris still IDENTICAL to the snapshot are replaced. A didChange landing
   mid-freeze rewrites that uri as plain maps, and its newer value must win —
   identity comparison is what makes that safe without a lock.
 
-  Returns the future, and parks it on the db as `:compaction`, so callers that
-  need the compact form to be present can wait for it."
+  Each pass mints a FRESH interner. That is the collection step: values whose
+  only referent was an evicted uri are not carried across, so the pool cannot
+  grow monotonically over a session. It also means ids are comparable only
+  within one generation, which is why nothing outside a block holds one.
+
+  Returns the future, and parks it on the db as `:compaction`; a pass already
+  in flight is not duplicated."
   [db*]
-  (let [snapshot (:analysis @db*)
-        fut (future
-      (try
-        (shared/logging-task
-          :internal/freeze-analysis
-          (let [[in frozen] (element/freeze-analysis snapshot)]
-            (swap! db*
-                   (fn [d]
-                     (assoc d
-                            :interner in
-                            :analysis (reduce-kv (fn [a uri buckets]
-                                                   (if (identical? (get snapshot uri) (get a uri))
-                                                     (assoc a uri buckets)
-                                                     a))
-                                                 (:analysis d)
-                                                 frozen))))))
-        (catch Throwable e
-          (logger/error logger-tag "Could not freeze analysis" e))))]
-    ;; Parked on the db so anything needing determinism can deref it. A
-    ;; background thread mutating db* is a race for any test asserting on
-    ;; :analysis, and one lib-suite error in five runs went unexplained
-    ;; before this existed — unreproduced, but a suite that can race a
-    ;; future is a liability whatever today's result was.
-    (swap! db* assoc :compaction fut)
-    fut))
+  (let [db @db*]
+    (if (or (:api? db)
+            (when-let [^java.util.concurrent.Future f (:compaction db)]
+              (not (.isDone f))))
+      ;; :api? covers the CLI and the babashka pod, where the process analyses,
+      ;; prints and exits — compaction there is ~230 ms and an allocation spike
+      ;; for a result System/exit discards, and on the pod path it would mint a
+      ;; new interner per invocation while old blocks kept the old ones alive.
+      (:compaction db)
+      (let [snapshot (:analysis db)
+            fut (future
+                  (try
+                    (shared/logging-task
+                      :internal/compact-analysis
+                      (let [[in frozen] (element/freeze-analysis snapshot)]
+                        (swap! db*
+                               (fn [d]
+                                 (-> d
+                                     (assoc :interner in :uris-since-compaction 0)
+                                     (assoc :analysis
+                                            (reduce-kv (fn [a uri buckets]
+                                                         (if (identical? (get snapshot uri) (get a uri))
+                                                           (assoc a uri buckets)
+                                                           a))
+                                                       (:analysis d)
+                                                       frozen)))))))
+                    (catch Throwable e
+                      (logger/error logger-tag "Could not compact analysis" e))))]
+        (swap! db* assoc :compaction fut)
+        fut))))
+
+(defn maybe-compact!
+  "Compacts if enough uris have reverted to plain maps since the last pass.
+  Cheap enough to call on every analysis write: one map lookup and a compare."
+  [db*]
+  (when (>= (long (:uris-since-compaction @db* 0)) (long compaction-threshold))
+    (compact! db*)))
 
 (defn ^:private copy-configs-from-classpath! [classpath settings db*]
   (when (and (get settings :copy-kondo-configs? true)
@@ -270,8 +296,8 @@
         ;; Canonicalize inline: pooling equal values is a cheap pass that caps
         ;; PEAK memory the moment the cache is read — measured 88.3 MiB
         ;; unshared against 61.6 pooled. The deep columnar freeze happens
-        ;; later and elsewhere, in the single `freeze-analysis!` call at the
-        ;; end of `initialize-project`. This function does NOT freeze.
+        ;; later and elsewhere, via `compact!` at the end of initialize-project
+        ;; and thereafter `maybe-compact!` on write. This function does NOT freeze.
         (let [analysis (lsp.kondo/canonicalize-analysis (:analysis db-cache))]
           (swap! db* (fn [state-db]
                        (let [state-db (merge state-db
@@ -453,7 +479,13 @@
         ;; this single pass over the whole analysis once every path has written.
         (when (or (not use-db-analysis?) source-changed?)
           (logger/info logger-tag "Caching db for next startup...")
-          (upsert-db-cache! @db*))
-        (freeze-analysis! db*))
+          ;; Waited on, not fired and forgotten. upsert-db-cache! runs
+          ;; remove-element-uris over the whole corpus — a second full copy —
+          ;; and compaction builds a third; overlapping them raised peak at the
+          ;; one moment this work exists to lower it.
+          (let [c (upsert-db-cache! @db*)]
+            (when (instance? clojure.core.async.impl.channels.ManyToManyChannel c)
+              (async/<!! c))))
+        (compact! db*))
       (swap! db* assoc :settings-auto-refresh? true)
       (publish-task-progress producer (:done task-list) progress-token))))

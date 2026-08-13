@@ -14,6 +14,7 @@
    [clojure-lsp.queries :as q]
    [clojure-lsp.settings :as settings]
    [clojure-lsp.shared :as shared]
+   [clojure-lsp.startup :as startup]
    [clojure.core.async :as async]
    [clojure.java.io :as io]
    [clojure.set :as set]
@@ -275,7 +276,11 @@
           (let [db @db*]
             (f.diagnostic/publish-diagnostics! uri components)
             (notify-references uri old-db db components)
-            (producer/refresh-test-tree producer [uri]))
+            (producer/refresh-test-tree producer [uri])
+            ;; This write reverted one uri to plain maps. Past a threshold the
+            ;; analysis is recompacted off-thread; without it a session only
+            ;; ever un-compacts.
+            (startup/maybe-compact! db*))
           (recur @db*))))))
 
 (defn did-change [uri changes version {:keys [db* current-changes-chan]}]

@@ -23,7 +23,8 @@
 (deftest every-row-is-complete
   (testing "no row can name a handler that does not resolve"
     (doseq [[method {:keys [handler kind exec]}] ports/registry]
-      (is (ifn? handler) method)
+      (is (var? handler) method)
+      (is (ifn? @handler) method)
       (is (#{:request :notification} kind) method)
       (is (#{:eventually :after-changes :inline} exec) method))))
 
@@ -43,7 +44,7 @@
   (testing ":threads decides whether the handler is called with 1 or 2 args"
     (doseq [[method {:keys [threads handler]}] ports/registry]
       (let [want (if (= :components threads) 1 2)
-            arities (->> (.getDeclaredMethods (class handler))
+            arities (->> (.getDeclaredMethods (class @handler))
                          (filter #(= "invoke" (.getName ^java.lang.reflect.Method %)))
                          (map #(count (.getParameterTypes ^java.lang.reflect.Method %)))
                          set)]
@@ -53,7 +54,7 @@
 (deftest handlers-come-from-handlers-ns
   (testing "a row whose handler is not a clojure-lsp handler is an extraction bug"
     (doseq [[method {:keys [handler]}] ports/registry]
-      (is (some #(identical? handler @%) (vals (ns-publics 'clojure-lsp.handlers)))
+      (is (some #(identical? handler %) (vals (ns-publics 'clojure-lsp.handlers)))
           (str method " handler is not from clojure-lsp.handlers")))))
 
 (deftest kind-matches-where-it-landed

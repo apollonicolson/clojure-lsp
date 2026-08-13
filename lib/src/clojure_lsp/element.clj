@@ -34,8 +34,9 @@
   (:require
    [clojure-lsp.logger :as logger])
   (:import
-   [clojure.lang Associative IFn IHashEq IPersistentCollection IPersistentMap
-    ILookup MapEntry MapEquivalence Seqable Util]
+   [clojure.lang Associative IEditableCollection IFn IHashEq IMeta IObj
+    IPersistentCollection IPersistentMap ILookup MapEntry MapEquivalence
+    Seqable Util]
    [java.util ArrayList Arrays HashMap]))
 
 (set! *warn-on-reflection* true)
@@ -64,11 +65,20 @@
   []
   (->Interner (HashMap.) (ArrayList.)))
 
+(defn ^:private pool-key
+  "Key for the intern pool. A java.util.HashMap compares with .equals, and
+  APersistentVector.equals is true for ANY equal java.util.List — so a vector
+  and an equal list collapsed to one id and whichever arrived first won,
+  turning (conj v 3) into a prepend. Colls carry their class in the key;
+  scalars do not, so the common path allocates nothing."
+  [v]
+  (if (coll? v) [(class v) v] v))
+
 (defn ^:private intern! [^Interner in v]
-  (or (.get ^HashMap (.pool in) v)
+  (or (.get ^HashMap (.pool in) (pool-key v))
       (let [^ArrayList vs (.vals in)
             id (int (inc (.size vs)))]
-        (.add vs v) (.put ^HashMap (.pool in) v id) id)))
+        (.add vs v) (.put ^HashMap (.pool in) (pool-key v) id) id)))
 
 (defn ^:private ivalue [^Interner in ^long id]
   (.get ^ArrayList (.vals in) (dec id)))
@@ -176,6 +186,19 @@
 
   Seqable
   (seq [this] (seq (-as-map this)))
+
+  ;; A map carries metadata and goes transient. Elem holds no metadata of its
+  ;; own — an element frozen out of the analysis never had any — so `meta` is
+  ;; nil and `with-meta` falls out to a plain map, the same escape `assoc`
+  ;; takes. Without these, (with-meta e {}) and (transient e) threw CCE.
+  IMeta
+  (meta [_] nil)
+
+  IObj
+  (withMeta [this m] (with-meta ^IPersistentMap (-as-map this) m))
+
+  IEditableCollection
+  (asTransient [this] (transient ^IPersistentMap (-as-map this)))
 
   Iterable
   (iterator [this] (.iterator ^Iterable (-as-map this)))
@@ -295,7 +318,7 @@
     (first
       (reduce (fn [[m ^long off] k]
                 (let [c (count (get buckets k))]
-                  [(assoc m k (subvec elems off (+ off c))) (+ off c)]))
+                  [(assoc m k (into [] (subvec elems off (+ off c)))) (+ off c)]))
               [{} 0] order))))
 
 (defn freeze-analysis
@@ -324,7 +347,11 @@
            (let [buckets (get analysis uri)
                  [bs off'] (reduce (fn [[bm ^long o] b]
                                      (let [c (count (get buckets b))]
-                                       [(assoc bm b (subvec elems o (+ o c))) (+ o c)]))
+                                       ;; `into []` not `subvec`: a SubVector retains its parent, so
+                 ;; every bucket pinned the whole 124k-element vector and
+                 ;; evicting a uri freed nothing. Copying refs costs one word
+                 ;; per element and is paid once per freeze.
+                 [(assoc bm b (into [] (subvec elems o (+ o c)))) (+ o c)]))
                                    [{} off] (keys buckets))]
              [(assoc m uri bs) off']))
          [{} 0] order))]))

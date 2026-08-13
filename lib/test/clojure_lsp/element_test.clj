@@ -178,3 +178,41 @@
       (is (= 'a (:name e)) "good keys still read")
       (is (nil? (:arity e)) "a keyword in an int column is dropped, not fatal")
       (is (nil? (:id e)) "a nil in an int column is dropped, not fatal"))))
+
+(deftest intern-does-not-collapse-a-vector-into-a-list
+  (testing "java equality made [1 2] and (list 1 2) one id; the survivor's type won"
+    (let [in (element/interner)
+          [_ [a b]] (element/freeze-block
+                      in [{:bucket :var-definitions :name 'a :name-row 1 :name-col 1
+                           :name-end-row 1 :name-end-col 2 :arglist-strs (list "x" "y")}
+                          {:bucket :var-definitions :name 'b :name-row 2 :name-col 1
+                           :name-end-row 2 :name-end-col 2 :arglist-strs ["x" "y"]}])]
+      (is (seq? (:arglist-strs a)) "a list must stay a list")
+      (is (vector? (:arglist-strs b)) "a vector must stay a vector")
+      (is (= ["x" "y" "z"] (conj (:arglist-strs b) "z")) "conj must append, not prepend"))))
+
+(deftest elem-supports-meta-and-transient
+  (let [[_ [e]] (element/freeze-block (element/interner)
+                                      [{:bucket :locals :name 'x :name-row 1 :name-col 1
+                                        :name-end-row 1 :name-end-col 2}])]
+    (testing "with-meta falls out to a map, the same escape assoc takes"
+      (is (nil? (meta e)))
+      (is (= {:tagged true} (meta (with-meta e {:tagged true}))))
+      (is (= 'x (:name (with-meta e {:tagged true})))))
+    (testing "transient works rather than throwing"
+      (is (= 'x (:name (persistent! (assoc! (transient e) :extra 1)))))
+      (is (= 1 (:extra (persistent! (assoc! (transient e) :extra 1))))))))
+
+(deftest freeze-does-not-pin-the-parent-vector
+  (testing "buckets are copies, not subvecs, so evicting a uri can free the rest"
+    (let [analysis (into {} (map (fn [i]
+                                   [(str "file:///" i ".clj")
+                                    {:var-usages [{:bucket :var-usages :name (symbol (str "v" i))
+                                                   :name-row 1 :name-col 1
+                                                   :name-end-row 1 :name-end-col 2}]}]))
+                         (range 40))
+          [_ frozen] (element/freeze-analysis analysis)
+          one (get-in frozen ["file:///0.clj" :var-usages])]
+      (is (not (instance? clojure.lang.APersistentVector$SubVector one))
+          "a SubVector would retain the whole corpus vector")
+      (is (= 1 (count one))))))

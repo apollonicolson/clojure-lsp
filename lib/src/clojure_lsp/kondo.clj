@@ -104,6 +104,10 @@
   [db {:keys [analysis external?]} merge-analysis]
   (-> db
       (update :analysis merge-analysis analysis)
+      ;; Every write of analysis lands here or in db-with-results, per the
+      ;; invariant below, so this is the one honest place to count how much of
+      ;; the analysis has reverted to plain maps since the last compaction.
+      (update :uris-since-compaction (fnil + 0) (count analysis))
       ;; Whenever the analysis is updated, we refresh the dep graph. This is the
       ;; only place this is done, so to keep the dep graph in sync with the
       ;; analysis, everything that puts analysis in the db must either call this
@@ -176,12 +180,23 @@
   "Returns a fn that returns a shared canonical instance for equal values,
   pooling them in a mutable map."
   []
-  (let [pool (java.util.HashMap.)]
+  ;; ConcurrentHashMap, not HashMap. The pool is threaded through
+  ;; normalization-config specifically so it can span batches, and the comment
+  ;; at run-kondo-on-paths-batch! reasons about that split — which is an open
+  ;; invitation to run the batches in parallel. An unsynchronized HashMap
+  ;; corrupts under that (lost entries, or a resize loop); the concurrent one
+  ;; costs a CAS on a map written once per distinct value.
+  (let [pool (java.util.concurrent.ConcurrentHashMap.)]
     (fn [v]
-      (if-let [pooled (.get pool v)]
-        pooled
-        (do (.put pool v v)
-            v)))))
+      ;; ConcurrentHashMap forbids null keys, and `if-let` would treat a pooled
+      ;; false as absent anyway — both are already canonical, so pass them
+      ;; through rather than pooling them.
+      (if (or (nil? v) (false? v))
+        v
+        (if-let [pooled (.get pool v)]
+          pooled
+          (do (.put pool v v)
+              v))))))
 
 (def ^:private element-canonical-keys
   "Keys whose values repeat heavily across elements, so pooling them shares
@@ -235,15 +250,25 @@
   (shared/logging-task
     :internal/canonicalize-analysis
     (let [canon (canonical-fn)
-          canonicalize-elements #(mapv (partial canonicalize-element canon) %)]
+          ;; Rebuild a vector only if some element in it actually changed
+          ;; identity. The first cut mapv'd unconditionally, reallocating every
+          ;; bucket vector in the corpus — ~13k of them — with the input held
+          ;; live for the whole pass, so old and new coexisted at the exact
+          ;; moment this function exists to cap peak.
+          canonicalize-elements
+          (fn [els]
+            (let [out (mapv (partial canonicalize-element canon) els)]
+              (if (every? true? (map identical? out els)) els out)))]
       (reduce-kv
         (fn [result uri buckets]
           ;; pool the analysis key so elements share its uri instance
           (canon uri)
-          (assoc result uri
-                 (reduce-kv (fn [bs bucket els] (assoc bs bucket (canonicalize-elements els)))
-                            buckets
-                            buckets)))
+          (let [bs (reduce-kv (fn [bs bucket els]
+                                (let [c (canonicalize-elements els)]
+                                  (if (identical? c els) bs (assoc bs bucket c))))
+                              buckets
+                              buckets)]
+            (if (identical? bs buckets) result (assoc result uri bs))))
         analysis
         analysis))))
 
