@@ -127,6 +127,16 @@
   (standalone-aot-jar opts)
   (bin {}))
 
+(defn ^:private pgo-supported?
+  "Whether this native-image accepts --pgo. Oracle GraalVM does, Community
+  Edition does not."
+  [graal-home]
+  (try
+    (let [ni (str (io/file graal-home "bin" (if (fs/windows?) "native-image.cmd" "native-image")))
+          {:keys [out err]} (b/process {:command-args [ni "--help-extra"] :out :capture :err :capture})]
+      (boolean (re-find #"--pgo" (str out err))))
+    (catch Exception _ false)))
+
 (defn native-cli [opts]
   (println "Building native image...")
   (if-let [graal-home (System/getenv "GRAALVM_HOME")]
@@ -144,8 +154,16 @@
                         "--features=clj_easy.graal_build_time.InitClojureClasses"
                         (when-not (fs/windows?) "-march=compatibility")
                         "-O1"
+                        ;; --pgo is Oracle GraalVM only. On Community Edition
+                        ;; native-image rejects it outright -- "Unrecognized
+                        ;; option(s): '--pgo=...'" -- so `bb native-cli` could
+                        ;; not build at all on CE, on any commit. Detected by
+                        ;; asking the binary rather than by parsing a version
+                        ;; string, since the flag is what actually matters.
                         (when-not (or (:pgo-instrument opts)
-                                      (fs/windows?)) "--pgo=graalvm/default.iprof")
+                                      (fs/windows?)
+                                      (not (pgo-supported? graal-home)))
+                          "--pgo=graalvm/default.iprof")
                         (or (System/getenv "CLOJURE_LSP_XMX")
                             "-J-Xmx8g")
                         (when (and linux? aarch64?)
