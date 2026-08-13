@@ -153,7 +153,10 @@
        (map #(count (.getParameterTypes ^java.lang.reflect.Method %)))
        (reduce min 99)))
 
-(defn ^:private row->fn [method {:keys [threads in handler out exec]}]
+(defn row-fn
+  "The function a row installs. Public because the defport transport builds
+  the same fn from the same row rather than duplicating the dispatch rules."
+  [method {:keys [threads in handler out exec]}]
   {:pre [(var? handler)]}
   (let [run (get executors exec)]
     (fn [_ components params]
@@ -187,4 +190,4 @@
     (let [^clojure.lang.MultiFn mf (if (= :request kind)
                                      jsonrpc.server/receive-request
                                      jsonrpc.server/receive-notification)]
-      (.addMethod mf method (row->fn method row)))))
+      (.addMethod mf method (row-fn method row)))))
