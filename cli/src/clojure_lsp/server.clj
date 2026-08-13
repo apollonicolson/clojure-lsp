@@ -196,42 +196,9 @@
 
 ;;;; clojure extra features
 
-(defmethod jsonrpc.server/receive-notification "clojure/serverInfo/log" [_ components _params]
-  (future
-    (try
-      (handler/server-info-log components)
-      (catch Throwable e
-        (logger/error e)
-        (throw e)))))
-
-(defmethod jsonrpc.server/receive-notification "clojure/cursorInfo/log" [_ components params]
-  (future
-    (try
-      (handler/cursor-info-log components (normalize-doc-uri params))
-      (catch Throwable e
-        (logger/error e)
-        (throw e)))))
-
 ;;;; Document sync features
 
 ;; https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_synchronization
-
-(defmethod jsonrpc.server/receive-notification "textDocument/didOpen" [_ components params]
-  (handler/did-open components (normalize-doc-uri params)))
-
-(defmethod jsonrpc.server/receive-notification "textDocument/didChange" [_ components params]
-  (handler/did-change components (normalize-doc-uri params)))
-
-(defmethod jsonrpc.server/receive-notification "textDocument/didSave" [_ components params]
-  (future
-    (try
-      (handler/did-save components (normalize-doc-uri params))
-      (catch Throwable e
-        (logger/error e)
-        (throw e)))))
-
-(defmethod jsonrpc.server/receive-notification "textDocument/didClose" [_ components params]
-  (handler/did-close components (normalize-doc-uri params)))
 
 ;;;; Workspace features
 
@@ -322,9 +289,6 @@
 (defmethod jsonrpc.server/receive-notification "initialized" [_ {:keys [server] :as components} _params]
   (when-let [register-capability (handler/initialized components known-files-pattern)]
     (jsonrpc.server/send-request server "client/registerCapability" register-capability)))
-
-(defmethod jsonrpc.server/receive-request "shutdown" [_ components _params]
-  (handler/shutdown components))
 
 (defmethod jsonrpc.server/receive-notification "exit" [_ {:keys [server]} _params]
   (exit server))

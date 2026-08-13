@@ -77,7 +77,11 @@
 (def ^:private executors
   {:eventually    (fn [f] (p/thread (f)))
    :after-changes (fn [f] (p/thread-call (changes-executor) (^:once fn* [] (f))))
-   :inline        (fn [f] (f))})
+   :inline        (fn [f] (f))
+   ;; a notification that must not block the dispatch loop, and whose failure
+   ;; would otherwise vanish: jsonrpc4clj swallows throwables from
+   ;; notifications, so these log before rethrowing.
+   :future-logged (fn [f] (future (try (f) (catch Throwable e (logger/error e) (throw e)))))})
 
 (def registry
   {
@@ -117,6 +121,27 @@
    "workspace/executeCommand"                 {:kind :request       :threads :params      :in nil                                :handler #'handler/execute-command                        :out :lsp4clj.coercer/any-or-error                          :exec :eventually}
    "workspace/symbol"                         {:kind :request       :threads :params      :in nil                                :handler #'handler/workspace-symbols                      :out :lsp4clj.coercer/workspace-symbols-or-error            :exec :eventually}
    "workspace/willRenameFiles"                {:kind :request       :threads :params      :in normalize-rename-files             :handler #'handler/will-rename-files                      :out :lsp4clj.coercer/workspace-edit-or-error               :exec :after-changes}
+   ;; --------------------------------------------------------------------
+   ;; Document sync and the log notifications. These were hand-written not
+   ;; because they are irregular but because they are not ->>-threaded --
+   ;; the generator classified on syntax, and (handler components (f params))
+   ;; is the same five slots written differently. The three :future-logged
+   ;; ones differ only in executor.
+   ;; --------------------------------------------------------------------
+   "textDocument/didOpen"
+   {:kind :notification :threads :params :in :doc-uri :handler #'handler/did-open  :out nil :exec :inline}
+   "textDocument/didChange"
+   {:kind :notification :threads :params :in :doc-uri :handler #'handler/did-change :out nil :exec :inline}
+   "textDocument/didClose"
+   {:kind :notification :threads :params :in :doc-uri :handler #'handler/did-close  :out nil :exec :inline}
+   "textDocument/didSave"
+   {:kind :notification :threads :params :in :doc-uri :handler #'handler/did-save   :out nil :exec :future-logged}
+   "clojure/serverInfo/log"
+   {:kind :notification :threads :components :in nil  :handler #'handler/server-info-log :out nil :exec :future-logged}
+   "clojure/cursorInfo/log"
+   {:kind :notification :threads :params :in :doc-uri :handler #'handler/cursor-info-log :out nil :exec :future-logged}
+   "shutdown"
+   {:kind :request :threads :components :in nil :handler #'handler/shutdown :out nil :exec :inline}
   })
 
 (defn ^:private arity

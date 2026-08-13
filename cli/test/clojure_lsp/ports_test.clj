@@ -13,11 +13,11 @@
       (is (empty? (remove live (keys ports/registry)))))
     (testing "the whole protocol surface is still 47 methods after the cut"
       (is (= 47 (count (disj live :default)))))
-    (testing "the hand-written remainder is lifecycle, sync and the log pair"
-      (is (= #{"initialize" "initialized" "shutdown" "exit" "$/setTrace"
-               "textDocument/didOpen" "textDocument/didChange"
-               "textDocument/didSave" "textDocument/didClose"
-               "clojure/serverInfo/log" "clojure/cursorInfo/log"}
+    (testing "the hand-written remainder is only what touches the server or the process"
+      ;; initialize builds capabilities and starts the liveness probe;
+      ;; initialized sends a request back; exit calls System/exit; $/setTrace
+      ;; reaches into the server object. Everything else is data.
+      (is (= #{"initialize" "initialized" "exit" "$/setTrace"}
              (set (remove (set (keys ports/registry)) (disj live :default))))))))
 
 (deftest every-row-is-complete
@@ -26,7 +26,7 @@
       (is (var? handler) method)
       (is (ifn? @handler) method)
       (is (#{:request :notification} kind) method)
-      (is (#{:eventually :after-changes :inline} exec) method))))
+      (is (#{:eventually :after-changes :inline :future-logged} exec) method))))
 
 ;; The three assertions below exist because the generated table shipped four
 ;; broken rows and the original tests passed anyway. `(ifn? handler)` is not a
