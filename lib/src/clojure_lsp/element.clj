@@ -32,11 +32,12 @@
   changes, and leaves the query-template sites in `queries.clj` — which `assoc`
   onto elements — falling out to a map exactly where they already did."
   (:require
+   [clojure-lsp.intern :as si]
    [clojure-lsp.logger :as logger])
   (:import
-   [clojure.lang Associative IEditableCollection IFn IHashEq IMeta IObj
-    IPersistentCollection IPersistentMap ILookup MapEntry MapEquivalence
-    Seqable Util]
+   [clojure.lang Associative Counted IEditableCollection IFn IHashEq IMeta
+    IObj Indexed IPersistentCollection IPersistentMap ILookup MapEntry
+    MapEquivalence IReduceInit Seqable Sequential Util]
    [java.util ArrayList Arrays HashMap]))
 
 (set! *warn-on-reflection* true)
@@ -45,43 +46,104 @@
   "Fraction of elements that must carry a key before it earns a dense column.
   0.16 splits the measured corpus 24 dense / 43 sparse; the 24 are exactly the
   keys the access-frequency count found hot in `lib/src`."
-  0.16)
+  ;; 0.5, not 0.16. A dense column costs 4 bytes per element unconditionally;
+  ;; a sparse entry costs 8 bytes but only for elements that HAVE the key. The
+  ;; break-even is therefore exactly half, and 0.16 put eleven keys on the wrong
+  ;; side of it -- :meta at 16.9% presence was paying for 128,451 slots to hold
+  ;; 21,708 values. Measured: those eleven occupy 5,651,844 bytes as columns
+  ;; against 3,095,000 as sparse pairs.
+  0.5)
 
 (defprotocol ^:private IMaterialise
   (^:private -as-map [this]
     "The element as a plain map. Every whole-map operation goes through here
     and none of the single-key ones do, so it stays off the hot path."))
 
-(deftype Interner [^HashMap pool ^ArrayList vals]
+(def ^:private TAG-SHIFT
+  "28, not 29. The id must stay a positive int: with a 29-bit shift the tag
+  space runs out at 3, and T-OBJ = 5 shifted left by 29 is 2,684,354,560 --
+  past Integer/MAX_VALUE, so every boxed value got a negative id and the column
+  write threw. At 28 the seven tags top out at exactly MAX_VALUE."
+  28)
+(def ^:private ID-MASK (dec (bit-shift-left 1 TAG-SHIFT)))
+(def ^:private T-SYM 1)
+(def ^:private T-STR 2)
+(def ^:private T-KW  3)
+(def ^:private T-INT 4)   ; the value itself, inline — no object at all
+(def ^:private T-OBJ 5)
+
+(deftype Interner [^clojure_lsp.intern.StringTable text
+                   ^ArrayList others
+                   ^HashMap other-idx]
   Object
-  (toString [_] (str "#Interner{:distinct " (.size vals) "}")))
+  (toString [_] (str "#Interner{:text " (si/size text) ", :other " (.size others) "}")))
 
 (defn interner
-  "A process-wide value pool. Append-only: ids are handed out once and stay
-  valid for the life of the db, which is what lets blocks frozen at different
-  times share them. Bounded by the project's distinct values — 28,188 measured
-  on clojure-lsp plus its dependencies — and grows only as edits introduce
-  genuinely new symbols."
+  "A value pool where the index holds no values.
+
+  Text — symbols, strings, keywords — goes into ONE packed table, and the id
+  carries a 3-bit tag saying how to rebuild it. Sharing one table across the
+  three types is deliberate: the symbol `foo`, the string \"foo\" and `:foo`
+  are one run of bytes and three ids. Measured on the real corpus, 26,637
+  string-like values are 23,741 distinct byte-runs.
+
+  The tag is also what makes that safe. Stringifying all three into a single
+  untagged table silently conflates them — which is why defnet keeps four
+  separate tables, and why one table plus a tag gets the same correctness with
+  the sharing kept.
+
+  READS ALLOCATE. `(:name e)` reconstructs a symbol from bytes every time,
+  where the old pool handed back one shared instance. That is the trade the
+  packing makes, and it is why comparisons belong on ids: two elements with
+  the same name have the same id, and `=` on the reconstructed symbols is the
+  slow way to learn what an int comparison already knew.
+
+  Small integers are encoded IN the id and never become objects. Everything
+  else — maps, sets, vectors — falls back to a boxed pool, which is the layer
+  still worth attacking: measured, 4,697 vectors cost 1.5 MiB, and they are
+  vectors OF strings that belong in the text table as id arrays."
   []
-  (->Interner (HashMap.) (ArrayList.)))
+  (->Interner (si/table) (ArrayList.) (HashMap.)))
 
-(defn ^:private pool-key
-  "Key for the intern pool. A java.util.HashMap compares with .equals, and
-  APersistentVector.equals is true for ANY equal java.util.List — so a vector
-  and an equal list collapsed to one id and whichever arrived first won,
-  turning (conj v 3) into a prepend. Colls carry their class in the key;
-  scalars do not, so the common path allocates nothing."
-  [v]
-  (if (coll? v) [(class v) v] v))
+(defn text-size
+  "Distinct byte runs in the text table. Sharing is visible here, not as
+  object identity."
+  ^long [^Interner in]
+  (si/size (.-text in)))
 
-(defn ^:private intern! [^Interner in v]
-  (or (.get ^HashMap (.pool in) (pool-key v))
-      (let [^ArrayList vs (.vals in)
-            id (int (inc (.size vs)))]
-        (.add vs v) (.put ^HashMap (.pool in) (pool-key v) id) id)))
+(defn ^:private intern! ^long [^Interner in v]
+  (let [txt (fn ^long [^long tag ^String s]
+              (bit-or (bit-shift-left tag TAG-SHIFT) (si/intern! (.-text in) s)))]
+    (cond
+      (symbol? v)  (txt T-SYM (str v))
+      (string? v)  (txt T-STR v)
+      (keyword? v) (txt T-KW (subs (str v) 1))
+      (and (integer? v) (<= 0 (long v) ID-MASK))
+      (bit-or (bit-shift-left T-INT TAG-SHIFT) (long v))
+      :else
+      ;; class-tagged key: a java.util.HashMap compares with .equals, and
+      ;; APersistentVector.equals is true for ANY equal java.util.List, so a
+      ;; vector and an equal list collapsed to one id and whichever arrived
+      ;; first won -- turning (conj v x) into a prepend. Reinstated after the
+      ;; rewrite above dropped it and a test caught the prepend.
+      (let [^HashMap idx (.-other-idx in)
+            v (if (coll? v) [(class v) v] v)]
+        (or (.get idx v)
+            (let [^ArrayList os (.-others in)
+                  i (.size os)]
+              (.add os (if (vector? v) (second v) v))
+              (.put idx v (bit-or (bit-shift-left T-OBJ TAG-SHIFT) i))
+              (.get idx v)))))))
 
 (defn ^:private ivalue [^Interner in ^long id]
-  (.get ^ArrayList (.vals in) (dec id)))
+  (let [tag (bit-shift-right id TAG-SHIFT)
+        i   (bit-and id ID-MASK)]
+    (condp == tag
+      T-SYM (symbol (si/str-of (.-text in) i))
+      T-STR (si/str-of (.-text in) i)
+      T-KW  (keyword (si/str-of (.-text in) i))
+      T-INT i
+      (.get ^ArrayList (.-others in) (int i)))))
 
 (deftype Block [^int n dense cols side ^Interner in]
   Object
@@ -237,22 +299,86 @@
 
 (def default-dense-keys
   "The keys that earn a dense column, measured once over the whole corpus
-  rather than per block. A block holds ~97 elements, so a density computed
-  inside one would be noise and two blocks could disagree about their own
-  layout. These are the keys carried by at least 16% of 124,277 elements —
-  the same set the access-frequency count found hot across `lib/src`."
-  [:alias :arity :bucket :col :context :defined-by :defined-by->lint-as
-   :end-col :end-row :external? :fixed-arities :from :from-var :id :meta
-   :name :name-col :name-end-col :name-end-row :name-row :ns :row :to :uri])
+  rather than per block -- a block holds too few elements for a density
+  computed inside it to mean anything, and two blocks could disagree about
+  their own layout.
+
+  These are the thirteen keys present in at least half of 128,451 elements,
+  which is the break-even against a sparse pair. The eleven that used to be
+  here -- :context 49.7%, :from-var 43.7%, :to 34.4%, :fixed-arities 32.1%,
+  :arity 28.5%, :defined-by and :...lint-as 20.4%, :ns 19.4%, :id 18.6%,
+  :alias 17.1%, :meta 16.9% -- now fall to the sparse side, where they are
+  charged per element that actually carries them."
+  [:bucket :col :end-col :end-row :external? :from :name :name-col
+   :name-end-col :name-end-row :name-row :row :uri])
+
+(deftype ElemVec [^Block block ^int from ^int to]
+  ;; A bucket, as a RANGE of handles rather than a vector of objects.
+  ;;
+  ;; The store held 129,146 Elem instances at 24 bytes -- 3.1 MiB, and the
+  ;; largest single item left once the columns and the interner were packed.
+  ;; They carry no state a handle does not: an Elem is a block reference plus
+  ;; an int, and a bucket's handles are contiguous. So the bucket keeps the
+  ;; range and mints an Elem when something actually asks for one.
+  ;;
+  ;; The trade is the same one the packed text table makes: retention becomes
+  ;; allocation. Reading a bucket allocates one Elem per element touched,
+  ;; against holding one per element that exists. That favours a store far
+  ;; larger than the slice of it any query reads, which is this one.
+  ;;
+  ;; Read-only deliberately. No conj or assoc reaches a bucket outside
+  ;; kondo's build path, which works in plain maps and never sees this type.
+  ;; Counted and IPersistentCollection both declare count(); one body serves
+  ;; both, and writing it twice is a ClassFormatError, not a warning.
+  Counted
+  Indexed
+  (nth [_ i]
+    (if (and (>= i 0) (< i (- to from)))
+      (->Elem block (int (+ from i)))
+      (throw (IndexOutOfBoundsException. (str i " of " (- to from))))))
+  (nth [this i nf] (if (and (>= i 0) (< i (- to from))) (.nth this i) nf))
+
+  Seqable
+  (seq [_] (when (< from to) (map #(->Elem block (int %)) (range from to))))
+
+  Sequential
+
+  IPersistentCollection
+  (count [_] (- to from))
+  (cons [this o] (conj (vec (seq this)) o))
+  (empty [_] [])
+  (equiv [this o] (= (seq this) (seq o)))
+
+  IReduceInit
+  (reduce [_ f init]
+    (loop [i from acc init]
+      (if (or (>= i to) (reduced? acc))
+        (unreduced acc)
+        (recur (inc i) (f acc (->Elem block (int i)))))))
+
+  Iterable
+  ;; the hint has to sit on a binding, not the (or ...) form — on the form it
+  ;; is dropped and every iteration reflects
+  (iterator [this]
+    (let [^Iterable xs (or (seq this) (list))]
+      (.iterator xs)))
+
+  IHashEq
+  (hasheq [this] (Util/hasheq (seq this)))
+
+  Object
+  (equals [this o] (= (seq this) (seq o)))
+  (hashCode [this] (.hashCode ^Object (vec (seq this))))
+  (toString [this] (str (vec (seq this)))))
 
 (defn ^:private raw-int
   "v as an int for a raw-int column, or the absent sentinel if it cannot be.
 
   A raw-int key is not guaranteed integral: `kondo/valid-element?` checks only
   the four name positions, and exempts java buckets entirely. An unguarded
-  `(int v)` threw on nil, on a keyword, and on anything past int range — inside
+  `(int v)` threw on nil, on a keyword, and on anything past int range -- inside
   the freeze future, which catches Throwable and logs, so ONE malformed element
-  out of 124,000 silently disabled compaction for the whole session. Dropping
+  out of 128,000 silently disabled compaction for the whole session. Dropping
   the key costs that one lookup; aborting cost everything."
   [k v]
   (if (and (integer? v)
@@ -304,7 +430,7 @@
                                (assoc! m k [ha va])))
                            (transient {}) (vec (.keySet hbuf))))
            block (->Block (int n) (vec dense) cols side in)]
-       [block (mapv #(->Elem block (int %)) (range n))]))))
+       [block (->ElemVec block (int 0) (int n))]))))
 
 (defn freeze-uri
   "Freezes one uri's `{bucket [element-map]}` into `{bucket [Elem]}` over the
@@ -314,11 +440,11 @@
   [^Interner in buckets]
   (let [order (vec (keys buckets))
         flat  (into [] (mapcat #(get buckets %)) order)
-        [_ elems] (freeze-block in flat)]
+        [blk _] (freeze-block in flat)]
     (first
       (reduce (fn [[m ^long off] k]
                 (let [c (count (get buckets k))]
-                  [(assoc m k (into [] (subvec elems off (+ off c)))) (+ off c)]))
+                  [(assoc m k (->ElemVec blk (int off) (int (+ off c)))) (+ off c)]))
               [{} 0] order))))
 
 (defn freeze-analysis
@@ -339,20 +465,22 @@
   (let [in    (interner)
         order (vec (keys analysis))
         flat  (into [] (mapcat (fn [uri] (mapcat val (get analysis uri)))) order)
-        [_ elems] (freeze-block in flat)]
+        [blk _] (freeze-block in flat)]
     [in
      (first
        (reduce
          (fn [[m ^long off] uri]
            (let [buckets (get analysis uri)
-                 [bs off'] (reduce (fn [[bm ^long o] b]
-                                     (let [c (count (get buckets b))]
-                                       ;; `into []` not `subvec`: a SubVector retains its parent, so
-                 ;; every bucket pinned the whole 124k-element vector and
-                 ;; evicting a uri freed nothing. Copying refs costs one word
-                 ;; per element and is paid once per freeze.
-                 [(assoc bm b (into [] (subvec elems o (+ o c)))) (+ o c)]))
-                                   [{} off] (keys buckets))]
+                 [bs off'] (reduce
+                             (fn [[bm ^long o] b]
+                               (let [c (count (get buckets b))]
+                                 ;; a handle range, not a copy and not a subvec:
+                                 ;; the SubVector here retained its parent, and
+                                 ;; the copy that replaced it retained 129,146
+                                 ;; Elem objects at 24 bytes each
+                                 [(assoc bm b (->ElemVec blk (int o) (int (+ o c))))
+                                  (+ o c)]))
+                             [{} off] (keys buckets))]
              [(assoc m uri bs) off']))
          [{} 0] order))]))
 

@@ -60,15 +60,25 @@
         b  {:var-usages      [{:bucket :var-usages :name 'baz :uri "file:///b.clj"
                                :row 9 :col 3 :to 'shared.ns}]}
         fa (element/freeze-uri in a)
-        fb (element/freeze-uri in b)]
+        after-a (element/text-size in)
+        fb (element/freeze-uri in b)
+        after-b (element/text-size in)]
     (testing "a frozen uri keeps its bucket shape and its contents"
       (is (= (set (keys a)) (set (keys fa))))
       (is (= (:var-definitions a) (:var-definitions fa)))
       (is (= (:var-usages a) (:var-usages fa)))
       (is (= (:var-usages b) (:var-usages fb))))
-    (testing "blocks frozen separately share values through the one interner"
-      (is (identical? (:to (first (:var-usages fa)))
-                      (:to (first (:var-usages fb))))))
+    (testing "blocks frozen separately share bytes through the one text table"
+      ;; NOT identical? -- a packed table shares the byte run, not the object,
+      ;; so each read reconstructs. Sharing is observable as one entry in the
+      ;; table, not as one instance in the heap.
+      (is (= (:to (first (:var-usages fa)))
+             (:to (first (:var-usages fb)))))
+      ;; block b introduces exactly two new byte runs -- 'baz and its uri.
+      ;; 'shared.ns is already in the table, so a third would mean the second
+      ;; block re-interned text the first had already packed.
+      (is (= 2 (- after-b after-a))
+          "the shared symbol is not re-interned by the second block"))
     (testing "replacing one uri leaves the other untouched — the whole point"
       (let [analysis {"file:///a.clj" fa "file:///b.clj" fb}
             b2 (element/freeze-uri in {:var-usages [{:bucket :var-usages :name 'quux
@@ -168,16 +178,17 @@
 
 (deftest un-columnable-values-do-not-abort-the-freeze
   (testing "a bad raw-int value drops that key instead of killing compaction"
+    ;; raw-int validation only applies where raw-int-keys overlaps the DENSE
+    ;; set, which since the threshold moved to 0.5 is the eight positions --
+    ;; :arity and :id are sparse now, and a sparse value is interned, where a
+    ;; keyword is perfectly legal.
     (let [bad {:bucket :var-usages :name 'a :name-row 1 :name-col 1
-               :name-end-row 1 :name-end-col 2
-               ;; :arity and :id are dense raw-int columns; a keyword and a nil
-               ;; must both be dropped rather than throw inside the freeze
-               :arity :many :id nil}
+               :name-end-row :many :name-end-col nil}
           [_ [e]] (element/freeze-block (element/interner) [bad])]
       (is (some? e) "the freeze survived")
       (is (= 'a (:name e)) "good keys still read")
-      (is (nil? (:arity e)) "a keyword in an int column is dropped, not fatal")
-      (is (nil? (:id e)) "a nil in an int column is dropped, not fatal"))))
+      (is (nil? (:name-end-row e)) "a keyword in an int column is dropped, not fatal")
+      (is (nil? (:name-end-col e)) "a nil in an int column is dropped, not fatal"))))
 
 (deftest intern-does-not-collapse-a-vector-into-a-list
   (testing "java equality made [1 2] and (list 1 2) one id; the survivor's type won"
@@ -216,3 +227,29 @@
       (is (not (instance? clojure.lang.APersistentVector$SubVector one))
           "a SubVector would retain the whole corpus vector")
       (is (= 1 (count one))))))
+
+(deftest bucket-is-a-handle-range-not-a-vector-of-objects
+  (let [ms (mapv (fn [i] {:bucket :var-usages :name (symbol (str "v" i))
+                          :uri "file:///a.clj" :name-row i :name-col 1
+                          :name-end-row i :name-end-col 4})
+                 (range 1 60))
+        [_ v] (element/freeze-block (element/interner) ms)]
+    (testing "it answers the read surface the codebase actually uses on buckets"
+      (is (= 59 (count v)))
+      (is (= (first ms) (nth v 0)))
+      (is (= (last ms) (last v)))
+      (is (= ms (seq v)))
+      (is (= ms v) "= against a real vector, both directions")
+      (is (= v ms))
+      (is (= (hash ms) (hash v)) "and hashes with it")
+      (is (sequential? v))
+      (is (false? (empty? v)))
+      (is (= 59 (count (into [] v))))
+      (is (= 59 (count (map :name v))))
+      (is (= 3 (count (filter #(< (:name-row %) 4) v))))
+      (is (= 59 (reduce (fn [n _] (inc n)) 0 v)) "reduce goes through IReduceInit"))
+    (testing "reduce short-circuits on reduced"
+      (is (= :hit (reduce (fn [_ e] (if (= 5 (:name-row e)) (reduced :hit) nil)) nil v))))
+    (testing "out of range behaves like a vector"
+      (is (= ::nf (nth v 999 ::nf)))
+      (is (thrown? IndexOutOfBoundsException (nth v 999))))))
