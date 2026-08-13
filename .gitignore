@@ -33,3 +33,6 @@ result
 
 # emacs
 *~
+
+# integration-test build output — sample-test-shadow compiles on every run
+cli/integration-test/sample-test-shadow/.shadow-cljs/
