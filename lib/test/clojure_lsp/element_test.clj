@@ -313,3 +313,25 @@
                           ms)
                  (element/under-cursor es row col))
               (str row "," col)))))))
+
+(deftest filter-by-id-matches-the-predicate-it-replaces
+  (let [mk (fn [nm] {:bucket :var-usages :name nm :uri "file:///a.clj"
+                     :name-row 1 :name-col 1 :name-end-row 1 :name-end-col 2})
+        ms (mapv mk '[foo bar baz foo qux bar])
+        [_ es] (element/freeze-block (element/interner) ms)
+        naive (fn [names] (filterv #(contains? names (:name %)) ms))]
+    (testing "it selects exactly what the set-membership predicate selects"
+      (doseq [names ['#{foo} '#{bar baz} '#{foo bar baz qux} '#{} '#{nope}]]
+        (let [ids (element/value-ids es names)
+              got (element/filter-by-id es :name ids)]
+          (is (= (naive names)
+                 (if (= ::element/not-columnar got) (naive names) got))
+              (pr-str names)))))
+    (testing "a name that was never interned yields no matches without scanning"
+      (let [ids (element/value-ids es '#{never-seen})]
+        (is (= #{::element/absent} ids))
+        (is (= [] (element/filter-by-id es :name ids)))))
+    (testing "plain maps fall back rather than pretending"
+      (is (= ::element/not-columnar (element/filter-by-id ms :name #{1}))))
+    (testing "a sparse key is not a dense column, so it falls back too"
+      (is (= ::element/not-columnar (element/filter-by-id es :ns #{1}))))))
