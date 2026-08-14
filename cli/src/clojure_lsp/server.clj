@@ -14,6 +14,8 @@
    [clojure-lsp.settings :as settings]
    [clojure-lsp.shared :as shared]
    [clojure-lsp.startup :as startup]
+   [clojure-lsp.transport :as transport]
+   [clojure-lsp.wire :as wire]
    [clojure.core.async :as async]
    [jsonrpc4clj.coercer :as jsonrpc.coercer]
    [jsonrpc4clj.io-server :as jsonrpc.io-server]
@@ -118,61 +120,64 @@
   (-debug [_this fmeta arg1 arg2] (log! :debug [arg1 arg2] fmeta))
   (-debug [_this fmeta arg1 arg2 arg3] (log! :debug [arg1 arg2 arg3] fmeta)))
 
+;; Holds a `wire`, not a server object. The seven calls it makes are the seven
+;; wire/IWire names, which is what lets the same producer serve either
+;; jsonrpc4clj or defport without a second copy of these bodies.
 (defrecord ^:private ClojureLspProducer
-           [server db*]
+           [wire db*]
   producer/IProducer
 
   (publish-diagnostic [_this diagnostic]
-    (jsonrpc.server/discarding-stdout
+    (wire/with-out-discarded wire
       (shared/logging-task
         :lsp/publish-diagnostics
         (some->> diagnostic
                  (conform-or-log ::coercer/publish-diagnostics-params)
-                 (jsonrpc.server/send-notification server "textDocument/publishDiagnostics")))))
+                 (wire/notify! wire "textDocument/publishDiagnostics")))))
 
   (refresh-code-lens [_this]
-    (jsonrpc.server/discarding-stdout
+    (wire/with-out-discarded wire
       (when (get-in @db* [:client-capabilities :workspace :code-lens :refresh-support])
-        (jsonrpc.server/send-request server "workspace/codeLens/refresh" nil))))
+        (wire/request! wire "workspace/codeLens/refresh" nil))))
 
   (publish-workspace-edit [_this edit]
-    (jsonrpc.server/discarding-stdout
+    (wire/with-out-discarded wire
       (when-let [conformed (conform-or-log ::coercer/workspace-edit-params {:edit edit})]
-        (let [request (jsonrpc.server/send-request server "workspace/applyEdit" conformed)
-              response (jsonrpc.server/deref-or-cancel request 10e3 ::timeout)]
+        (let [request (wire/request! wire "workspace/applyEdit" conformed)
+              response (wire/await! wire request 10e3 ::timeout)]
           (if (= ::timeout response)
             (logger/error ":apply-workspace-edit No response from client after 10 seconds while applying workspace-edit.")
             response)))))
 
   (show-document-request [_this document-request]
-    (jsonrpc.server/discarding-stdout
+    (wire/with-out-discarded wire
       (when (get-in @db* [:client-capabilities :window :show-document])
         (shared/logging-task
           :lsp/show-document-request
           (some->> document-request
                    (conform-or-log ::coercer/show-document-request)
-                   (jsonrpc.server/send-request server "window/showDocument"))))))
+                   (wire/request! wire "window/showDocument"))))))
 
   (publish-progress [_this percentage message progress-token]
-    (jsonrpc.server/discarding-stdout
+    (wire/with-out-discarded wire
       ;; ::coercer/notify-progress
       (->> (lsp.requests/work-done-progress percentage message progress-token)
-           (jsonrpc.server/send-notification server "$/progress"))))
+           (wire/notify! wire "$/progress"))))
 
   (show-message-request [_this message type actions]
-    (jsonrpc.server/discarding-stdout
+    (wire/with-out-discarded wire
       (when-let [conformed (conform-or-log ::coercer/show-message-request
                                            {:type    type
                                             :message message
                                             :actions actions})]
-        (let [request (jsonrpc.server/send-request server "window/showMessageRequest" conformed)
+        (let [request (wire/request! wire "window/showMessageRequest" conformed)
               ;; High timeout as we probably want to wait some time for user input
-              response (jsonrpc.server/deref-or-cancel request 10e5 ::timeout)]
+              response (wire/await! wire request 10e5 ::timeout)]
           (when-not (= response ::timeout)
             (:title response))))))
 
   (show-message [_this message type extra]
-    (jsonrpc.server/discarding-stdout
+    (wire/with-out-discarded wire
       (let [message-content {:message message
                              :type type
                              :extra extra}]
@@ -180,11 +185,11 @@
           :lsp/show-message
           (some->> message-content
                    (conform-or-log ::coercer/show-message)
-                   (jsonrpc.server/send-notification server "window/showMessage"))))))
+                   (wire/notify! wire "window/showMessage"))))))
 
   (refresh-test-tree [_this uris]
     (async/thread
-      (jsonrpc.server/discarding-stdout
+      (wire/with-out-discarded wire
         (let [db @db*]
           (when (some-> db :client-capabilities :experimental :test-tree)
             (shared/logging-task
@@ -192,7 +197,7 @@
               (doseq [uri uris]
                 (some->> (f.test-tree/tree uri db)
                          (conform-or-log ::clojure-coercer/publish-test-tree-params)
-                         (jsonrpc.server/send-notification server "clojure/textDocument/testTree"))))))))))
+                         (wire/notify! wire "clojure/textDocument/testTree"))))))))))
 
 ;;;; clojure extra features
 
@@ -256,14 +261,20 @@
       (or {})
       (settings/clean-client-settings)))
 
-(defn ^:private exit [server]
+(defn ^:private exit [wire]
   (shared/logging-task
     :lsp/exit
-    (jsonrpc.server/shutdown server) ;; blocks, waiting up to 10s for previously received messages to be processed
+    (wire/shutdown! wire) ;; blocks, waiting up to 10s for previously received messages to be processed
     (shutdown-agents)
     (System/exit 0)))
 
-(defmethod jsonrpc.server/receive-request "initialize" [_ {:keys [db* server] :as components} params]
+;; The four lifecycle methods are written once, as plain functions of
+;; (components, params), and registered twice: on jsonrpc4clj's multimethods
+;; just below, and in `lifecycle` for the defport transport, which reads that
+;; map off the components. They stay hand-written because each one reaches for
+;; the wire itself, which is the one thing a ports/registry row cannot express.
+
+(defn ^:private on-initialize [{:keys [db* wire] :as components} params]
   (logger/info startup/logger-tag "Initializing...")
   ;; TODO: According to the spec, we shouldn't process any other requests or
   ;; notifications until we've received this request. Furthermore, we shouldn't
@@ -281,22 +292,38 @@
                       (:client-info params)
                       (some-> params :work-done-token str))
   (when-let [trace-level (:trace params)]
-    (jsonrpc.server/set-trace-level server trace-level))
+    (wire/trace-level! wire trace-level))
   (when-let [parent-process-id (:process-id params)]
-    (jsonrpc.liveness-probe/start! parent-process-id log-wrapper-fn #(exit server)))
+    (jsonrpc.liveness-probe/start! parent-process-id log-wrapper-fn #(exit wire)))
   {:capabilities (capabilities (settings/all @db*))})
 
-(defmethod jsonrpc.server/receive-notification "initialized" [_ {:keys [server] :as components} _params]
+(defn ^:private on-initialized [{:keys [wire] :as components} _params]
   (when-let [register-capability (handler/initialized components known-files-pattern)]
-    (jsonrpc.server/send-request server "client/registerCapability" register-capability)))
+    (wire/request! wire "client/registerCapability" register-capability))
+  nil)
 
-(defmethod jsonrpc.server/receive-notification "exit" [_ {:keys [server]} _params]
-  (exit server))
+(defn ^:private on-exit [{:keys [wire]} _params]
+  (exit wire))
 
-(defmethod jsonrpc.server/receive-notification "$/setTrace" [_ {:keys [server]} {:keys [value]}]
+(defn ^:private on-set-trace [{:keys [wire]} {:keys [value]}]
   (shared/logging-task
     :set-trace
-    (jsonrpc.server/set-trace-level server value)))
+    (wire/trace-level! wire value)))
+
+(def ^:private lifecycle
+  {"initialize"  on-initialize
+   "initialized" on-initialized
+   "exit"        on-exit
+   "$/setTrace"  on-set-trace})
+
+(defmethod jsonrpc.server/receive-request "initialize" [_ components params]
+  (on-initialize components params))
+(defmethod jsonrpc.server/receive-notification "initialized" [_ components params]
+  (on-initialized components params))
+(defmethod jsonrpc.server/receive-notification "exit" [_ components params]
+  (on-exit components params))
+(defmethod jsonrpc.server/receive-notification "$/setTrace" [_ components params]
+  (on-set-trace components params))
 
 (defn- spawn-async-loop! [task-name ch f]
   (async/thread
@@ -358,7 +385,11 @@
     ;; db/db*, so it can be inspected in the nREPL.
     (alter-var-root #'db/db* (constantly db*))))
 
-(defn start-server! [server log-path]
+(defn start-server!
+  "Builds the components and hands control to `serve!`, which blocks until the
+  input closes. `wire` is how the producer and the lifecycle methods talk back
+  to the client; `serve!` is the read loop of whichever stack provided it."
+  [wire serve! log-path]
   (let [db* (atom db/initial-db)
         timbre-logger (->TimbreLogger db*)
         log-path (if log-path
@@ -368,25 +399,44 @@
                      log-path)
                    (logger/setup timbre-logger))
         _ (swap! db* assoc :log-path log-path)
-        producer (ClojureLspProducer. server db*)
+        producer (ClojureLspProducer. wire db*)
         components {:db* db*
                     :logger timbre-logger
                     :producer producer
-                    :server server
+                    :wire wire
+                    ;; read by the defport transport, which has no
+                    ;; multimethods to install the four lifecycle methods on
+                    :lifecycle lifecycle
                     :current-changes-chan (async/chan 1)
                     :diagnostics-chan (async/chan 1)
                     :watched-files-chan (async/chan 1)
                     :edits-chan (async/chan 1)}]
     (logger/info "[server]" "Starting server...")
-    (monitor-server-logs (:log-ch server))
+    (monitor-server-logs (wire/log-ch wire))
     (setup-dev-environment db* components)
     (spawn-async-tasks! components)
-    (jsonrpc.server/start server components)))
+    (serve! components)))
+
+(def transport-env-var
+  "Set to \"defport\" to serve over defport's stdio transport instead of
+  jsonrpc4clj. Off by default: jsonrpc4clj is what every release has shipped
+  and what the integration suite has always exercised, and the defport path
+  trades a smaller stack for a trace implementation that carries method names
+  only. Choosing it here rather than at build time is what lets the same
+  binary be run both ways against the same suite."
+  "CLOJURE_LSP_TRANSPORT")
+
+(defn ^:private defport? []
+  (= "defport" (System/getenv transport-env-var)))
 
 (defn run-lsp-io-server! [trace-level log-path]
-  (jsonrpc.server/discarding-stdout
-    (let [log-ch (async/chan (async/sliding-buffer 20))
-          server (jsonrpc.io-server/stdio-server {:log-ch log-ch
-                                                  :trace-ch log-ch
-                                                  :trace-level trace-level})]
-      (start-server! server log-path))))
+  (let [log-ch (async/chan (async/sliding-buffer 20))]
+    (if (defport?)
+      (let [w (transport/stdio-wire {:trace-level trace-level :log-ch log-ch})]
+        (wire/with-out-discarded w
+          (start-server! w #(transport/start! w %) log-path)))
+      (jsonrpc.server/discarding-stdout
+        (let [server (jsonrpc.io-server/stdio-server {:log-ch log-ch
+                                                      :trace-ch log-ch
+                                                      :trace-level trace-level})]
+          (start-server! (wire/jsonrpc-wire server) #(jsonrpc.server/start server %) log-path))))))
