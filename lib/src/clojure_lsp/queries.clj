@@ -112,12 +112,17 @@
     (comp xf-analysis->by-bucket
           (mapcat (fn [buckets]
                     (mapcat (fn [bucket-name]
-                              (when-let [elems (seq (get buckets bucket-name))]
-                                (let [got (element/filter-by-id
-                                            elems k (element/value-ids elems values))]
-                                  (if (= :clojure-lsp.element/not-columnar got)
-                                    (filter #(contains? vset (get % k)) elems)
-                                    got))))
+                              ;; NOT `seq` -- a bucket is an ElemVec, which is
+                              ;; what carries the block, and seq'ing it hands
+                              ;; the columnar path a plain seq of Elems and
+                              ;; drops it to the fallback.
+                              (let [elems (get buckets bucket-name)]
+                                (when (pos? (count elems))
+                                  (let [got (element/filter-by-id
+                                              elems k (element/value-ids elems values))]
+                                    (if (= :clojure-lsp.element/not-columnar got)
+                                      (filter #(contains? vset (get % k)) elems)
+                                      got)))))
                             bucket-names))))))
 (defn ^:private xf-analysis->scoped-path-analysis [path-uri]
   (filter #(string/starts-with? (:uri %) path-uri)))

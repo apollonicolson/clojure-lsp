@@ -111,7 +111,8 @@
       ;; Whenever the analysis is updated, we refresh the dep graph. This is the
       ;; only place this is done, so to keep the dep graph in sync with the
       ;; analysis, everything that puts analysis in the db must either call this
-      ;; function or db-with-results, which calls this function.
+      ;; function or db-with-results, which calls this function. The one
+      ;; exemption is db-with-frozen-analysis below, which states its case.
       (dep-graph/refresh-analysis (select-keys (:analysis db) (keys analysis))
                                   analysis
                                   (not external?))))
@@ -121,6 +122,24 @@
   for the same uris."
   [db results]
   (db-with-analysis* db results merge))
+
+(defn db-with-frozen-analysis
+  "Install a REPRESENTATION-only rewrite of the analysis.
+
+  The one exemption from the invariant above, and it is narrow. Compaction
+  rebuilds the same elements as columns: every value in `frozen` is `=` to the
+  value it replaces, key for key, so the dep graph derived from it is already
+  correct and refreshing it would recompute an identical result over every uri
+  in the project. `:uris-since-compaction` resets rather than accumulates for
+  the same reason -- nothing here reverted to plain maps, which is what that
+  counter counts.
+
+  Not a general write path. Anything that changes what the analysis SAYS goes
+  through `db-with-analysis` or `db-with-results`; this exists so that reading
+  the invariant leads to its exception rather than to a direct assoc in
+  another namespace."
+  [db frozen]
+  (assoc db :analysis frozen :uris-since-compaction 0))
 
 (defn db-with-merged-analysis
   "Like `db-with-analysis` but merges new buckets into the existing per-uri

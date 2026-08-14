@@ -612,8 +612,8 @@
   shipped and a reviewer caught it — the collecting form is not a superset of
   the searching one."
   [elems ^long row ^long col]
-  (if (instance? Elem (first elems))
-    (let [^Block b (.-store ^Elem (first elems))
+  (if (instance? ElemVec elems)
+    (let [^Block b (.-block ^ElemVec elems)
           nr (get (.cols b) :name-row)
           nc (get (.cols b) :name-col)
           er (get (.cols b) :name-end-row)
@@ -642,13 +642,21 @@
   what `queries/xf-under-cursor` did, and defnet measured crossing a store
   boundary once per element at 4.6x the cost of crossing it once per question.
 
-  Falls back to a plain predicate when handed maps, which is what a uri
-  written since the last compaction holds. A uri is frozen atomically, so
-  every element in one bucket vector has the same representation and the
-  same block."
+  Fast only for an `ElemVec` -- a bucket, which is a handle RANGE into one
+  block, so hoisting the four columns out of the loop is a property of the
+  type and not of how many blocks happen to exist. Everything else takes the
+  plain predicate: a bucket written since the last compaction is a vector of
+  maps, and a concatenation across uris is a seq that may span generations.
+  Both are correct there, because `Elem` answers `:name-row` like a map does.
+
+  Dispatching instead on `(instance? Elem (first elems))` -- which is what
+  this did -- reads ONE element's block and applies its columns to every
+  element in the collection. Sound only while exactly one block exists, which
+  is true today and is not a thing a caller can see or a reviewer should have
+  to check."
   [elems ^long row ^long col]
-  (if (instance? Elem (first elems))
-    (let [^Block b (.-store ^Elem (first elems))
+  (if (instance? ElemVec elems)
+    (let [^Block b (.-block ^ElemVec elems)
           nr (get (.cols b) :name-row)
           nc (get (.cols b) :name-col)
           er (get (.cols b) :name-end-row)
@@ -678,8 +686,8 @@
   a name up once and comparing ints is the point; reconstructing a symbol per
   element to hash it is what this replaces."
   [elems vs]
-  (when (instance? Elem (first elems))
-    (let [^Block b (.-store ^Elem (first elems))
+  (when (instance? ElemVec elems)
+    (let [^Block b (.-block ^ElemVec elems)
           in (.in b)]
       (into #{}
             (map (fn [v]
@@ -695,14 +703,39 @@
             vs))))
 
 (defn filter-by-id
-  "Elements of `elems` whose dense column `k` holds one of `ids`.
+  "Elements of `elems` whose column `k` holds one of `ids`.
 
-  One int comparison per element against a column already in cache. The
-  per-element form reads the column, rebuilds a value from packed bytes and
-  hashes it — measured at 4.32x on the cursor queries, which do the same
-  thing with positions."
+  DENSE `k`: one int comparison per element against a column already in
+  cache. The per-element form reads the column, rebuilds a value from packed
+  bytes and hashes it — measured at 4.32x on the cursor queries, which do the
+  same thing with positions.
+
+  SPARSE `k`: the pairs are ordered by handle, so a bucket's slice of them is
+  one binary search away, and the walk touches only elements that CARRY the
+  key. Skipping is worth something only where the key is patchy WITHIN the
+  bucket being asked about, and that is rarer than the corpus figure suggests:
+  `:to` is on 34.4% of all elements but on 40,443 of 40,443 :var-usages, the
+  only bucket that carries it, so there the walk covers the whole bucket. The
+  measured 1.39x comes from the other side of the trade -- `(:to e)` is itself
+  a binary search over this same array, followed by rebuilding a symbol from
+  packed bytes and hashing it, once per element, and none of that happens
+  here.
+
+  Returns ::not-columnar when it declines — `elems` is not a bucket, `k` is
+  not stored, or the ids are for a raw position column, where an interned id
+  means nothing. That is the caller's cue to run the predicate this replaces.
+
+  WHEN IT PAYS. Only when FEW elements match. This returns a vector per
+  bucket, where the predicate it replaces is a fused transducer step with no
+  intermediate collection, so the id match trades a per-element read against a
+  per-match allocation. `find-references` on `clojure.core/=` selects 1,974 of
+  40,443 var-usages and measured 2.12x; the unused-public-var linter's
+  namespace filter selects 15,415 of the same 40,443 and measured 0.64x —
+  slower, and it was not adopted there. Isolated, the filter is 1.33x dense
+  and 1.39x sparse; in a pipeline, selectivity decides. Measure the call site,
+  not the function."
   [elems k ids]
-  (if (or (nil? ids) (not (instance? Elem (first elems))))
+  (if (or (nil? ids) (not (instance? ElemVec elems)))
     ::not-columnar
     (let [want (into #{} (remove #{::absent}) ids)]
       (if (empty? want)
@@ -710,7 +743,34 @@
         ;; caller asked for none. Either way no element can match, and that
         ;; is a result, not a reason to fall back to scanning.
         []
-        (let [^Block b (.-store ^Elem (first elems))]
-          (if-let [^ints c (get (.cols b) k)]
-            (into [] (filter (fn [^Elem e] (contains? want (long (aget c (.-handle e)))))) elems)
-            ::not-columnar))))))
+        (let [^ElemVec ev elems
+              ^Block b (.-block ev)
+              from (.-from ev)
+              to (.-to ev)
+              dense (when-not (raw-int-keys k) (get (.cols b) k))
+              side (get (.side b) k)]
+          (cond
+            dense
+            ;; `into` over the bucket's own reduce, not a hand-rolled loop over
+            ;; the handle range. The loop allocates an Elem only for matches
+            ;; and still measured 0.81x of this — 6.45 ms against 5.25 ms over
+            ;; 40,452 var-usages. Allocation is not the cost here; the reduce
+            ;; path is.
+            (let [^ints c dense]
+              (into [] (filter (fn [^Elem e] (contains? want (long (aget c (.-handle e)))))) elems))
+
+            side
+            (let [[^ints ha ^ints va] side
+                  p (Arrays/binarySearch ha (int from))
+                  ;; binarySearch returns -(insertion point) - 1 on a miss,
+                  ;; and the bucket's first handle need not carry the key
+                  lo (if (neg? p) (dec (- p)) p)]
+              (loop [j (long lo) acc (transient [])]
+                (if (or (>= j (alength ha)) (>= (aget ha (int j)) to))
+                  (persistent! acc)
+                  (recur (inc j)
+                         (if (contains? want (long (aget va (int j))))
+                           (conj! acc (->Elem b (aget ha (int j))))
+                           acc)))))
+
+            :else ::not-columnar))))))

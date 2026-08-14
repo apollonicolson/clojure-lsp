@@ -212,7 +212,12 @@
   Each pass mints a FRESH interner. That is the collection step: values whose
   only referent was an evicted uri are not carried across, so the pool cannot
   grow monotonically over a session. It also means ids are comparable only
-  within one generation, which is why nothing outside a block holds one.
+  within one generation, which is why nothing outside a block holds one --
+  including the db, which used to park it under `:interner`. Nothing ever read
+  that key, and it kept a superseded pool reachable for as long as the db
+  lived: every uri could revert to plain maps and the pool would still be
+  held. The blocks own the interner; a block that nothing points at takes its
+  pool with it.
 
   Returns the future, and parks it on the db as `:compaction`; a pass already
   in flight is not duplicated."
@@ -231,18 +236,17 @@
                   (try
                     (shared/logging-task
                       :internal/compact-analysis
-                      (let [[in frozen] (element/freeze-analysis snapshot)]
+                      (let [[_in frozen] (element/freeze-analysis snapshot)]
                         (swap! db*
                                (fn [d]
-                                 (-> d
-                                     (assoc :interner in :uris-since-compaction 0)
-                                     (assoc :analysis
-                                            (reduce-kv (fn [a uri buckets]
-                                                         (if (identical? (get snapshot uri) (get a uri))
-                                                           (assoc a uri buckets)
-                                                           a))
-                                                       (:analysis d)
-                                                       frozen)))))))
+                                 (lsp.kondo/db-with-frozen-analysis
+                                   d
+                                   (reduce-kv (fn [a uri buckets]
+                                                (if (identical? (get snapshot uri) (get a uri))
+                                                  (assoc a uri buckets)
+                                                  a))
+                                              (:analysis d)
+                                              frozen))))))
                     (catch Throwable e
                       (logger/error logger-tag "Could not compact analysis" e))))]
         (swap! db* assoc :compaction fut)

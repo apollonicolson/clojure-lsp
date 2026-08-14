@@ -335,3 +335,91 @@
       (is (= ::element/not-columnar (element/filter-by-id ms :name #{1}))))
     (testing "a sparse key is not a dense column, so it falls back too"
       (is (= ::element/not-columnar (element/filter-by-id es :ns #{1}))))))
+
+;; A bucket is an ElemVec — a handle range into ONE block — and that, not the
+;; number of blocks that happen to exist, is what makes hoisting the columns
+;; out of the scan loop sound. These pin the dispatch.
+
+(deftest columnar-scans-dispatch-on-the-bucket-not-the-first-element
+  (let [mk (fn [row nm] {:bucket :var-usages :name nm :uri "file:///a.clj"
+                         :name-row row :name-col 1 :name-end-row row :name-end-col 9})
+        in (element/interner)
+        ;; two blocks whose :name-row columns narrow to DIFFERENT java types:
+        ;; rows under 128 give byte[], rows over 32767 give int[]
+        small (mapv #(mk % (symbol (str "s" %))) [1 2 3])
+        big   (mapv #(mk % (symbol (str "b" %))) [100000 100001])
+        [_ a] (element/freeze-block in small)
+        [_ b] (element/freeze-block in big)
+        naive (fn [els row col]
+                (filterv (fn [{:keys [name-row name-col name-end-row name-end-col]}]
+                           (and name-row (<= (long name-row) row (long name-end-row))
+                                (<= (long name-col) col (long name-end-col))))
+                         els))]
+    (testing "each bucket alone takes the column scan and agrees with the predicate"
+      (doseq [[bucket ms] [[a small] [b big]]
+              row [0 1 2 3 100000 100001] col [0 1 5 9 10]]
+        (is (= (naive ms row col) (element/under-cursor bucket row col))
+            (str row "," col))))
+    (testing "a concatenation ACROSS blocks is answered correctly, not from block one"
+      ;; The predecessor dispatched on `(instance? Elem (first elems))`, read
+      ;; the first element's block, and applied its byte[] column to handles
+      ;; belonging to the second — reading the wrong row, or off the end.
+      (let [both (concat (seq a) (seq b))
+            ms   (into small big)]
+        (doseq [row [0 1 2 3 100000 100001] col [0 1 5 9 10]]
+          (is (= (naive ms row col) (element/under-cursor both row col))
+              (str "mixed " row "," col))
+          (is (= (first (naive ms row col)) (element/first-under-cursor both row col))
+              (str "mixed first " row "," col)))))))
+
+(deftest the-columnar-path-is-actually-taken
+  ;; filter-by-id answers ::not-columnar when it declines, so a test that
+  ;; accepts either answer proves nothing. These assert which branch ran.
+  (let [mk (fn [nm] {:bucket :var-usages :name nm :uri "file:///a.clj"
+                     :name-row 1 :name-col 1 :name-end-row 1 :name-end-col 2})
+        ms (mapv mk '[foo bar baz foo])
+        [_ es] (element/freeze-block (element/interner) ms)]
+    (testing "a bucket resolves ids and filters by them"
+      (let [ids (element/value-ids es '#{foo})]
+        (is (some? ids) "value-ids declined an ElemVec")
+        (is (= (filterv #(= 'foo (:name %)) ms) (element/filter-by-id es :name ids)))))
+    (testing "seq'ing a bucket loses the block, and both scans decline"
+      ;; why queries/xf-buckets-elems-matching holds the bucket rather than
+      ;; calling seq on it: a seq of Elems has no block to read columns from
+      (let [sq (seq es)]
+        (is (nil? (element/value-ids sq '#{foo})))
+        (is (= ::element/not-columnar (element/filter-by-id sq :name #{1})))
+        ;; declining is not the same as being wrong
+        (is (= (filterv #(= 1 (:name-row %)) ms) (element/under-cursor sq 1 1)))))))
+
+(deftest filter-by-id-covers-sparse-columns
+  ;; :to is on 34.4% of elements, so it is sparse — a pair of handle/value
+  ;; arrays rather than a column. Matching it used to fall back to the
+  ;; predicate, which reads the key with a binary search per element.
+  (let [mk (fn [i to] (cond-> {:bucket :var-usages :name (symbol (str "v" i))
+                               :uri "file:///a.clj" :name-row i :name-col 1
+                               :name-end-row i :name-end-col 9}
+                        to (assoc :to to)))
+        ms (mapv (fn [i] (mk i (when (odd? i) (symbol (str "ns" (mod i 6))))))
+                 (range 1 60))
+        [_ es] (element/freeze-block (element/interner) ms)
+        naive (fn [tos] (filterv #(contains? tos (:to %)) ms))]
+    (testing "it selects what the predicate selects, and does not decline"
+      (doseq [tos ['#{ns1} '#{ns1 ns3} '#{ns1 ns3 ns5} '#{ns0} '#{nope}]]
+        (let [got (element/filter-by-id es :to (element/value-ids es tos))]
+          (is (not= ::element/not-columnar got) (str "declined for " tos))
+          (is (= (naive tos) got) (pr-str tos)))))
+    (testing "elements that lack the key entirely are never matched"
+      ;; the even ones carry no :to at all, and absence is not equality
+      (is (every? odd? (map :name-row (element/filter-by-id
+                                        es :to (element/value-ids es '#{ns1 ns3 ns5}))))))
+    (testing "a bucket that is a slice sees only its own handles"
+      (let [in (element/interner)
+            frozen (element/freeze-uri in {:var-usages (subvec ms 0 20)
+                                           :var-definitions (subvec ms 20 40)})
+            b1 (:var-usages frozen)
+            b2 (:var-definitions frozen)]
+        (is (= (filterv #(contains? '#{ns1 ns3} (:to %)) (subvec ms 0 20))
+               (element/filter-by-id b1 :to (element/value-ids b1 '#{ns1 ns3}))))
+        (is (= (filterv #(contains? '#{ns1 ns3} (:to %)) (subvec ms 20 40))
+               (element/filter-by-id b2 :to (element/value-ids b2 '#{ns1 ns3}))))))))
